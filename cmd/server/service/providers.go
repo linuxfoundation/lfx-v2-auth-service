@@ -508,14 +508,18 @@ func QueueSubscriptions(ctx context.Context) error {
 			auth0Domain = fmt.Sprintf("%s.auth0.com", os.Getenv(constants.Auth0TenantEnvKey))
 		}
 
-		// Built apart from the impersonation flow: the account search
-		// authorizes no caller, so it does not need it.
-		userAccountSearcher, errAccountSearcher := auth0.NewUserAccountSearcher(ctx, auth0Domain)
-		if errAccountSearcher != nil {
-			slog.WarnContext(ctx, "user account search unavailable", "error", errAccountSearcher)
-		} else {
-			opts = append(opts, service.WithUserAccountSearcherForMessageHandler(userAccountSearcher))
+		// Built apart from the impersonation flow: the account lookup
+		// authorizes no caller, so it does not need it. A failure is not
+		// survivable: without its own reader the account read would fall
+		// back to the shared one, whose retries it must not use.
+		userAccountReader, userAccountSearcher, errAccountLookup := auth0.NewUserAccountLookup(ctx, auth0Domain)
+		if errAccountLookup != nil {
+			return fmt.Errorf("failed to create the user account lookup: %w", errAccountLookup)
 		}
+		opts = append(opts,
+			service.WithUserAccountReaderForMessageHandler(userAccountReader),
+			service.WithUserAccountSearcherForMessageHandler(userAccountSearcher),
+		)
 
 		impersonationFlow, err := auth0.NewImpersonationFlow(ctx, auth0Domain)
 		if err != nil {

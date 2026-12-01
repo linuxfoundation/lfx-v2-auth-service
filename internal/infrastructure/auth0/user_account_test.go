@@ -1,0 +1,247 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package auth0
+
+import (
+	"bytes"
+	"context"
+	stderrors "errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+)
+
+// accountMessage is a request on the account read subject.
+type accountMessage struct{ data string }
+
+func (m accountMessage) Subject() string      { return constants.UserAccountReadSubject }
+func (m accountMessage) Data() []byte         { return []byte(m.data) }
+func (m accountMessage) Respond([]byte) error { return nil }
+
+// scriptedAPI answers each Management API request with the next entry of the
+// script of its path, repeating the last one, and counts the requests.
+type scriptedAPI struct {
+	mu       sync.Mutex
+	scripts  map[string][]scriptedAnswer
+	requests []string
+}
+
+type scriptedAnswer struct {
+	status int
+	body   string
+}
+
+func (s *scriptedAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = append(s.requests, req.URL.Path)
+
+	answer := scriptedAnswer{status: http.StatusNotFound, body: `{"message":"The user does not exist."}`}
+	if script := s.scripts[req.URL.Path]; len(script) > 0 {
+		answer = script[0]
+		if len(script) > 1 {
+			s.scripts[req.URL.Path] = script[1:]
+		}
+	}
+	return &http.Response{
+		StatusCode: answer.status,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(answer.body)),
+		Request:    req,
+	}, nil
+}
+
+// The account read promises at most two Management API calls a request, so its
+// reader sends each of its two requests once, whatever Auth0 answers.
+func TestUserAccountReader_NeverRetries(t *testing.T) {
+	const (
+		searchPath  = "/api/v2/users"
+		readPath    = "/api/v2/users/auth0|jdoe"
+		record      = `{"user_id":"auth0|jdoe","identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe"}]}`
+		found       = `{"success":true,"data":{"username":"jdoe","blocked":false,"emails":[],"logins":[]}}`
+		unavailable = `{"success":false,"error":"user account read is unavailable"}`
+	)
+	ok := scriptedAnswer{status: http.StatusOK, body: record}
+	okList := scriptedAnswer{status: http.StatusOK, body: "[" + record + "]"}
+	throttled := scriptedAnswer{status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests"}`}
+	failing := scriptedAnswer{status: http.StatusServiceUnavailable, body: `{"message":"unavailable"}`}
+
+	tests := []struct {
+		name         string
+		body         string
+		scripts      map[string][]scriptedAnswer
+		wantReply    string
+		wantRequests []string
+	}{
+		{
+			name:         "by user id",
+			body:         `{"user_id":"auth0|jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{readPath: {ok}},
+			wantReply:    found,
+			wantRequests: []string{readPath},
+		},
+		{
+			name:         "by username",
+			body:         `{"username":"jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{searchPath: {okList}, readPath: {ok}},
+			wantReply:    found,
+			wantRequests: []string{searchPath, readPath},
+		},
+		{
+			name:         "the read is throttled",
+			body:         `{"user_id":"auth0|jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{readPath: {throttled}},
+			wantReply:    unavailable,
+			wantRequests: []string{readPath},
+		},
+		{
+			name:         "the read fails once and would then succeed",
+			body:         `{"user_id":"auth0|jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{readPath: {failing, ok}},
+			wantReply:    unavailable,
+			wantRequests: []string{readPath},
+		},
+		{
+			name:         "the search fails",
+			body:         `{"username":"jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{searchPath: {failing}, readPath: {ok}},
+			wantReply:    unavailable,
+			wantRequests: []string{searchPath},
+		},
+		{
+			name:         "the search is throttled once and would then succeed",
+			body:         `{"username":"jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{searchPath: {throttled, okList}, readPath: {ok}},
+			wantReply:    unavailable,
+			wantRequests: []string{searchPath},
+		},
+		{
+			name:         "the search succeeds and the read is throttled",
+			body:         `{"username":"jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{searchPath: {okList}, readPath: {throttled, ok}},
+			wantReply:    unavailable,
+			wantRequests: []string{searchPath, readPath},
+		},
+		{
+			name:         "an unknown user id",
+			body:         `{"user_id":"auth0|nobody"}`,
+			wantReply:    `{"success":false,"error":"user not found"}`,
+			wantRequests: []string{"/api/v2/users/auth0|nobody"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &scriptedAPI{scripts: tt.scripts}
+			reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api)
+			handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountReaderForMessageHandler(reader))
+
+			reply, err := handler.GetUserAccount(context.Background(), accountMessage{data: tt.body})
+
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.wantReply, string(reply))
+			assert.Equal(t, tt.wantRequests, api.requests)
+		})
+	}
+}
+
+// stalledTokenSource is a token endpoint that never answers until released.
+type stalledTokenSource struct{ release chan struct{} }
+
+func (s stalledTokenSource) Token() (*oauth2.Token, error) {
+	<-s.release
+	return nil, stderrors.New("released")
+}
+
+// A token fetch takes no context and can last 30 seconds. The account lookup
+// waits for it only as long as its request lasts, with a cold token cache and
+// with an expired one, and sends nothing to the Management API.
+func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
+	caches := map[string]*oauth2.Token{
+		"cold cache":    nil,
+		"expired token": {AccessToken: "old", Expiry: time.Now().Add(-time.Hour)},
+	}
+
+	for name, cached := range caches {
+		t.Run(name, func(t *testing.T) {
+			stalled := stalledTokenSource{release: make(chan struct{})}
+			t.Cleanup(func() { close(stalled.release) })
+			tokens := &TokenManager{tokenSource: oauth2.ReuseTokenSource(cached, stalled)}
+
+			api := &fakeManagementAPI{body: `[]`}
+			handler := service.NewMessageHandlerOrchestrator(
+				service.WithUserAccountReaderForMessageHandler(newUserAccountReader(testImpersonationDomain, tokens, api)),
+				service.WithUserAccountSearcherForMessageHandler(&userAccountSearch{search: &userSearch{
+					domain:     testImpersonationDomain,
+					tokens:     tokens,
+					httpClient: newUserSearchHTTPClient(api),
+				}}),
+			)
+
+			start := time.Now()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			read, err := handler.GetUserAccount(ctx, accountMessage{data: `{"username":"jdoe"}`})
+			require.NoError(t, err)
+			assert.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, string(read))
+
+			ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			search, err := handler.SearchUserAccounts(ctx, searchMessage{data: `{"query":"jdoe"}`})
+			require.NoError(t, err)
+			assert.Equal(t, `{"success":false,"error":"user account search is unavailable"}`, string(search))
+
+			assert.Less(t, time.Since(start), 5*time.Second)
+			assert.Zero(t, api.count())
+		})
+	}
+}
+
+// On the Auth0 path, with logging at debug, no log line holds the username,
+// the user ID, a handle or an email of an account that is read, found or not.
+func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	record := `{"user_id":"auth0|jdoe.unique-marker","email":"mail-marker@example.test","identities":[` +
+		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe.unique-marker"},` +
+		`{"connection":"github","provider":"github","user_id":4242,"profileData":{"nickname":"handle-marker"}}]}`
+	api := &scriptedAPI{scripts: map[string][]scriptedAnswer{
+		"/api/v2/users":                          {{status: http.StatusOK, body: "[" + record + "]"}, {status: http.StatusOK, body: "[]"}},
+		"/api/v2/users/auth0|jdoe.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|jdoe.unique-marker"}`}},
+	}}
+	reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api)
+	handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountReaderForMessageHandler(reader))
+
+	for _, tt := range []struct{ body, want string }{
+		{`{"username":"jdoe.unique-marker"}`, `"handle":"handle-marker"`},
+		{`{"username":"jdoe.unique-marker"}`, `"error":"user not found"`},
+		{`{"user_id":"auth0|jdoe.unique-marker"}`, `"error":"user account read is unavailable"`},
+		{`{"user_id":"auth0|missing.unique-marker"}`, `"error":"user not found"`},
+	} {
+		reply, err := handler.GetUserAccount(context.Background(), accountMessage{data: tt.body})
+		require.NoError(t, err)
+		require.Contains(t, string(reply), tt.want)
+	}
+
+	got := logs.String()
+	for _, absent := range []string{"unique-marker", "handle-marker", "mail-marker"} {
+		assert.NotContains(t, got, absent)
+	}
+	assert.Contains(t, got, `"outcome":"found"`)
+}

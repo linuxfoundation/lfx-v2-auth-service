@@ -106,10 +106,11 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 - The username search is the one the other reads use. For a username made only of digits that equals the ID of
   another account's social login, it can reply `user not found`.
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
-  record. The reply, emails and handles are not logged; a username or a user ID appears only redacted, at debug
-  level.
+  record. The reply, emails and handles are not logged. With Auth0, a username or a user ID appears only redacted, at
+  debug level. The mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for
+  in its own log lines.
 - Requests to the identity provider are the same two the other reads make (a search by username and a read by ID),
-  with the service's own credentials.
+  with the service's own credentials. Each is sent once: this subject does not retry a failed or throttled request.
 
 ---
 
@@ -181,7 +182,8 @@ nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
 - No term is matched against an email address, and the service asks the identity provider for no email field.
 - For a single-term query the service also looks up the exact username, against both the record's `username` and the
   ID of its database identity, and merges it in. An LFID that is held only in a linked database identity is found by
-  typing it in full. If this lookup fails, the prefix results are returned.
+  typing it in full. If either request fails, the reply is `user account search is unavailable`, never a shorter
+  list.
 - Only accounts with an LFID (a `Username-Password-Authentication` identity) are returned, and `username` is that
   identity's ID.
 - Results are ordered exact username, username prefix, then the rest, each by username. The identity provider returns
@@ -211,16 +213,18 @@ Management API budget with sign-in and profile flows. Callers are not asked to l
   request takes a token before any call to the identity provider. With none there it waits for one, up to 2 seconds;
   if none can arrive within 2 seconds it replies the subject's `unavailable` string at once. An `invalid request`
   takes no token.
-- **Deadline.** A handler replies within 10 seconds of starting a request, the wait for a token included. The time a
-  message waits behind another in the service's subscription is outside that bound: a caller can time out first, and a
-  request whose caller gave up can still run. A caller's request timeout must be longer than 10 seconds (the LFX MCP
-  server uses 12).
+- **Deadline.** A handler replies within 10 seconds of starting a request, the wait for a token included, and the wait
+  for the service's own access token when it has to be renewed. A fetch of that token that outlives the request is not
+  cancelled: it ends by the token manager's own bound, and its token serves the next request. The time a message waits
+  behind another in the service's subscription is outside that bound: a caller can time out first, and a request whose
+  caller gave up can still run. A caller's request timeout must be longer than 10 seconds (the LFX MCP server uses
+  12).
 
-A request costs at most two Management API calls. The bucket is per process because the replicas share no
-state: with the chart's default of three replicas the two subjects add at most 3 requests a second, 15 in a burst,
-so at most 6 Management API calls a second. The total moves with the replica count. The rate is chosen to
-stay a small part of the rate limits Auth0 publishes for the Management API; it does not rest on a limit measured on
-the tenant in use.
+A request costs at most two Management API calls, since neither subject retries one. The bucket is per process because
+the replicas share no state: with the chart's default of three replicas the two subjects add at most 3 requests a
+second, 15 in a burst, so at most 6 Management API calls a second. The total moves with the replica count. The rate is
+chosen to stay a small part of the rate limits Auth0 publishes for the Management API; it does not rest on a limit
+measured on the tenant in use.
 
 The numbers are constants in `internal/service/user_account.go`. They are deliberately not a chart value or an
 environment variable: changing them changes what these subjects promise, so it goes through review.

@@ -195,21 +195,6 @@ type userAccountSearch struct {
 	search *userSearch
 }
 
-// NewUserAccountSearcher creates the account searcher. It needs the service's
-// M2M client only, not the impersonation flow: it authorizes no caller.
-func NewUserAccountSearcher(ctx context.Context, domain string) (port.UserAccountSearcher, error) {
-	tokens, err := NewM2MTokenManager(ctx, Config{Domain: domain})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create M2M token manager for user account search: %w", err)
-	}
-
-	return &userAccountSearch{search: &userSearch{
-		domain:     domain,
-		tokens:     tokens,
-		httpClient: newUserSearchHTTPClient(nil),
-	}}, nil
-}
-
 // parseUserAccountSearchTerms applies the term rules of user.search to a query
 // of the account search, and refuses one that holds "@": the account search
 // does not search email addresses.
@@ -238,7 +223,7 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 	}
 	limit = clampUserSearchLimit(limit)
 
-	m2mToken, err := s.search.tokens.GetToken(ctx)
+	m2mToken, err := tokenWithin(ctx, s.search.tokens)
 	if err != nil {
 		// The wrapped error can carry the token endpoint's response body, so it
 		// is logged here and never returned to the caller.
@@ -253,15 +238,15 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 	}
 
 	// As in SearchUsers, the unranked prefix page can miss a short exact LFID.
-	// Here the exact lookup is by username only, and best effort.
+	// Here the exact lookup is by username only, and its failure fails the
+	// search: a caller must be able to tell a throttled search from a short list.
 	if len(terms) == 1 {
 		exact, errExact := s.search.fetchFields(ctx, m2mToken,
 			buildExactUsernameQuery(terms[0]), userAccountSearchFields, userSearchExactFetchSize)
 		if errExact != nil {
-			slog.WarnContext(ctx, "exact user lookup failed, using prefix results only")
-		} else {
-			users = mergeAuth0Users(exact, users)
+			return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
 		}
+		users = mergeAuth0Users(exact, users)
 	}
 
 	// The shared ranking has email steps. No email takes part in this search,

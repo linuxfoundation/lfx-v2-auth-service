@@ -33,6 +33,14 @@ type UserSearcher interface {
 	SearchUsers(ctx context.Context, subjectToken, query string, limit int) ([]model.UserSearchResult, error)
 }
 
+// UserAccountReader reads users for the account read of trusted internal
+// services. It is the read half of UserReader, so that a backend can serve the
+// account read through a reader of its own.
+type UserAccountReader interface {
+	GetUser(ctx context.Context, user *model.User) (*model.User, error)
+	SearchUser(ctx context.Context, user *model.User, criteria string) (*model.User, error)
+}
+
 // UserAccountSearcher searches accounts by name or by the start of a username
 // for trusted internal services. Unlike UserSearcher it authorizes no caller,
 // and it never searches email addresses.

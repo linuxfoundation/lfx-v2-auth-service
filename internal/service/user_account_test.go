@@ -380,10 +380,14 @@ func TestGetUserAccount_BoundsTheProviderCalls(t *testing.T) {
 }
 
 // The deadline is the handler's own: with an identity provider that never
-// answers, both subjects reply unavailable when it passes.
+// answers, both subjects reply unavailable when it passes, and the wait for a
+// token counts towards it.
 func TestUserAccountLookup_ProviderNeverAnswers(t *testing.T) {
+	var deadlines []time.Time
 	reader := accountReader(t, nil)
 	reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
+		deadline, _ := ctx.Deadline()
+		deadlines = append(deadlines, deadline)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -391,10 +395,39 @@ func TestUserAccountLookup_ProviderNeverAnswers(t *testing.T) {
 		WithUserReaderForMessageHandler(reader),
 		WithUserAccountSearcherForMessageHandler(&mockAccountSearcher{block: true}),
 	)
-	handler.userAccountTimeout = 20 * time.Millisecond
+	handler.userAccountTimeout = 40 * time.Millisecond
 
+	start := time.Now()
 	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
 	require.Equal(t, replySearchUnavailable, searchUserAccounts(t, handler, `{"query":"jo doe"}`))
+
+	// A request that first waits for a token has that much less for the provider.
+	handler.userAccountLimiter.full = time.Now().Add(userAccountRateBurst * time.Second)
+	handler.userAccountLimiter.sleep = func(ctx context.Context, _ time.Duration) bool {
+		return sleepContext(ctx, 20*time.Millisecond)
+	}
+	waited := time.Now()
+	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+
+	require.Len(t, deadlines, 2)
+	require.WithinDuration(t, waited.Add(40*time.Millisecond), deadlines[1], 15*time.Millisecond)
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+// A backend can serve the account read through a reader of its own, which then
+// takes the place of the shared one.
+func TestGetUserAccount_UsesTheAccountReader(t *testing.T) {
+	shared := accountReader(t, nil)
+	shared.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+		t.Error("the shared reader must not be called")
+		return nil, fmt.Errorf("unexpected GetUser call")
+	}
+	handler := newAccountHandler(t,
+		WithUserReaderForMessageHandler(shared),
+		WithUserAccountReaderForMessageHandler(accountReader(t, &model.User{UserID: "auth0|jdoe", Username: "jdoe"})),
+	)
+
+	require.Equal(t, "jdoe", accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)).Username)
 }
 
 func TestGetUserAccount_Fields(t *testing.T) {

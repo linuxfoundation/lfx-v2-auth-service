@@ -55,6 +55,9 @@ type messageHandlerOrchestrator struct {
 	userSearcher     port.UserSearcher
 	eventPublisher   port.EventPublisher
 	aliasManager     port.AliasManager
+	// userAccountReader, when set, serves the account read in place of
+	// userReader: a backend can bound that subject's calls on its own.
+	userAccountReader port.UserAccountReader
 	// userAccountSearcher is apart from userSearcher on purpose: it serves a
 	// subject that verifies no caller.
 	userAccountSearcher port.UserAccountSearcher
@@ -121,6 +124,13 @@ func WithImpersonatorForMessageHandler(impersonator port.Impersonator) MessageHa
 func WithUserSearcherForMessageHandler(userSearcher port.UserSearcher) MessageHandlerOrchestratorOption {
 	return func(m *messageHandlerOrchestrator) {
 		m.userSearcher = userSearcher
+	}
+}
+
+// WithUserAccountReaderForMessageHandler sets the user account reader for the message handler orchestrator
+func WithUserAccountReaderForMessageHandler(userAccountReader port.UserAccountReader) MessageHandlerOrchestratorOption {
+	return func(m *messageHandlerOrchestrator) {
+		m.userAccountReader = userAccountReader
 	}
 }
 

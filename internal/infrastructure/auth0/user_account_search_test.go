@@ -252,17 +252,6 @@ func TestSearchAccounts_Results(t *testing.T) {
 			query: "joan",
 			want:  "joan,joanna,abe,zed",
 		},
-		{
-			name: "a failed exact lookup falls back to the prefix page",
-			api: &fakeManagementAPI{respond: func(q string) (int, string) {
-				if strings.HasPrefix(q, "(username:joan OR") {
-					return http.StatusServiceUnavailable, "{}"
-				}
-				return http.StatusOK, "[" + userJSON("joanna") + "]"
-			}},
-			query: "joan",
-			want:  "joanna",
-		},
 	}
 
 	for _, tt := range tests {
@@ -314,12 +303,30 @@ func TestSearchAccounts_RefusedQueries(t *testing.T) {
 	}
 }
 
+// Either request of a search can fail, and each failure is the fixed error: a
+// throttled exact lookup must not pass for a short list.
 func TestSearchAccounts_UpstreamFailure(t *testing.T) {
+	exactLookupAnswers := func(status int) *fakeManagementAPI {
+		return &fakeManagementAPI{respond: func(q string) (int, string) {
+			if strings.HasPrefix(q, "(username:joan OR") {
+				return status, `{"message":"failed for joan"}`
+			}
+			return http.StatusOK, "[" + userJSON("joanna") + "]"
+		}}
+	}
 	failing := map[string]http.RoundTripper{
 		"throttled":   &fakeManagementAPI{status: http.StatusTooManyRequests, body: `{"message":"too many requests for joan"}`},
 		"unavailable": &fakeManagementAPI{status: http.StatusServiceUnavailable, body: `{"message":"query joan timed out"}`},
 		"timed out": roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, context.DeadlineExceeded
+		}),
+		"exact lookup throttled":   exactLookupAnswers(http.StatusTooManyRequests),
+		"exact lookup unavailable": exactLookupAnswers(http.StatusServiceUnavailable),
+		"exact lookup timed out": roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(req.URL.Query().Get("q"), "(username:joan OR") {
+				return nil, context.DeadlineExceeded
+			}
+			return exactLookupAnswers(http.StatusOK).RoundTrip(req)
 		}),
 		// Never reached: this case has no token to send.
 		"no token": &fakeManagementAPI{body: `[]`},

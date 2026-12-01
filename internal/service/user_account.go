@@ -231,7 +231,13 @@ func (m *messageHandlerOrchestrator) GetUserAccount(ctx context.Context, msg por
 // the record always comes from GetUser, which the identity provider answers
 // consistently, so a block set a moment ago shows.
 func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup userAccountLookup) (*model.User, error) {
-	if m.userReader == nil {
+	var reader port.UserAccountReader
+	switch {
+	case m.userAccountReader != nil:
+		reader = m.userAccountReader
+	case m.userReader != nil:
+		reader = m.userReader
+	default:
 		return nil, errUserAccountNoReader
 	}
 	if !m.userAccountLimiter.take(ctx) {
@@ -241,14 +247,14 @@ func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup
 	// The Auth0 adapter reads by UserID, the Authelia one by Sub.
 	target := &model.User{UserID: lookup.value, Sub: lookup.value}
 	if lookup.by == "username" {
-		found, err := m.userReader.SearchUser(ctx, &model.User{Username: lookup.value}, constants.CriteriaTypeUsername)
+		found, err := reader.SearchUser(ctx, &model.User{Username: lookup.value}, constants.CriteriaTypeUsername)
 		if err != nil {
 			return nil, err
 		}
 		target = found
 	}
 
-	return m.userReader.GetUser(ctx, target)
+	return reader.GetUser(ctx, target)
 }
 
 // toUserAccount maps a user record to the reply of the account read.
