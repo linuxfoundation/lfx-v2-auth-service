@@ -34,7 +34,7 @@ Exactly one of the two fields:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `user_id` | string | The account's ID at the identity provider. After trimming: 1 to 255 bytes, no white space, no control character, and not `.` or `..` |
+| `user_id` | string | The account's ID at the identity provider. After trimming: 1 to 255 bytes, no white space, no control character, not `.` or `..`, and not starting with `by-` |
 | `username` | string | The LFID username, matched exactly and case-sensitively. After trimming: 1 to 128 characters, each a letter, a digit or one of `. _ - + ' @` |
 
 Any other field is ignored. The fields are typed: a value is never read as a token, so a username or a user ID with
@@ -232,8 +232,8 @@ environment variable: changing them changes what these subjects promise, so it g
 The bound covers these two subjects only. A lookup by email first calls
 [`email_to_sub`](email_lookups.md), which this service does not rate-limit.
 
-The LFX MCP server, the first consumer, caps the identifiers of one call, sends them one at a time, does not retry
-and stops at the first `unavailable` reply.
+The LFX MCP server, the first consumer, caps the identifiers of one call, sends them one at a time, does not retry,
+and stops at the first `unavailable` reply and at any failure reply of the email lookup.
 
 ---
 

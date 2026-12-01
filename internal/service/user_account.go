@@ -160,11 +160,12 @@ func parseUserAccountReadRequest(data []byte) (userAccountLookup, bool) {
 	return userAccountLookup{}, false
 }
 
-// isUserAccountUserID reports whether s may be read as a user ID. "." and
-// ".." are refused because the ID becomes a URL path segment, where they name
-// another resource.
+// isUserAccountUserID reports whether s may be read as a user ID. The ID
+// becomes a URL path segment, so three shapes no backend issues are refused:
+// "." and "..", which name another resource there, and a "by-" prefix, which
+// reads as a lookup route and not as the ID of a record.
 func isUserAccountUserID(s string) bool {
-	if s == "" || len(s) > userAccountUserIDMaxBytes || s == "." || s == ".." {
+	if s == "" || len(s) > userAccountUserIDMaxBytes || s == "." || s == ".." || strings.HasPrefix(s, "by-") {
 		return false
 	}
 	return !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })

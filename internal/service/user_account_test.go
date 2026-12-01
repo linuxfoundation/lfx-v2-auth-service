@@ -310,6 +310,7 @@ func TestGetUserAccount_InvalidRequest(t *testing.T) {
 		`{"user_id":"auth0|j\u0000doe"}`,
 		`{"user_id":"."}`,
 		`{"user_id":".."}`,
+		`{"user_id":"by-private-marker"}`,
 		// A byte that is not UTF-8: the decoder would repair it into a valid ID.
 		"{\"user_id\":\"auth0|j\xffdoe\"}",
 	}
