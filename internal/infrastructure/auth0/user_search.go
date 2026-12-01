@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/api"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
@@ -57,7 +59,21 @@ const (
 	// userSearchFields limits the Auth0 response to what the filter and the
 	// picker read.
 	userSearchFields = "user_id,username,name,given_name,family_name,email,email_verified,identities"
+
+	// userAccountSearchFields limits the Auth0 response of the account search
+	// to what it returns or filters on. It asks for no email field.
+	userAccountSearchFields = "user_id,username,name,given_name,family_name,identities"
 )
+
+// userSearchQueryFields are the fields a term of user.search is matched
+// against, as a prefix.
+var userSearchQueryFields = []string{"name", "given_name", "family_name", "username", "email"}
+
+// userAccountSearchQueryFields are the fields a term of the account search is
+// matched against, as a prefix. email is deliberately not one of them: with it
+// the subject would find accounts by part of an email address, verified or
+// not.
+var userAccountSearchQueryFields = []string{"name", "given_name", "family_name", "username"}
 
 // subjectAuthorizer verifies an impersonator's subject token and returns its subject.
 type subjectAuthorizer interface {
@@ -171,14 +187,121 @@ func (s *userSearch) SearchUsers(ctx context.Context, subjectToken, query string
 	return results, nil
 }
 
-// fetch runs one Management API user search. A failure is reported with a fixed
-// message: the upstream body can echo the query.
+// userAccountSearch searches Auth0 users by name for trusted internal services.
+// It is a type of its own, over a userSearch with no authorizer, so that it can
+// never stand in for the user search of impersonators, whose every call is
+// authorized first.
+type userAccountSearch struct {
+	search *userSearch
+}
+
+// NewUserAccountSearcher creates the account searcher. It needs the service's
+// M2M client only, not the impersonation flow: it authorizes no caller.
+func NewUserAccountSearcher(ctx context.Context, domain string) (port.UserAccountSearcher, error) {
+	tokens, err := NewM2MTokenManager(ctx, Config{Domain: domain})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create M2M token manager for user account search: %w", err)
+	}
+
+	return &userAccountSearch{search: &userSearch{
+		domain:     domain,
+		tokens:     tokens,
+		httpClient: newUserSearchHTTPClient(nil),
+	}}, nil
+}
+
+// parseUserAccountSearchTerms applies the term rules of user.search to a query
+// of the account search, and refuses one that holds "@": the account search
+// does not search email addresses.
+func parseUserAccountSearchTerms(query string) ([]string, error) {
+	if strings.Contains(query, "@") {
+		return nil, errors.NewValidation("query must not contain @")
+	}
+	return parseUserSearchTerms(query)
+}
+
+// ValidateAccountQuery reports whether SearchAccounts would refuse query,
+// without calling Auth0.
+func (s *userAccountSearch) ValidateAccountQuery(query string) error {
+	_, err := parseUserAccountSearchTerms(query)
+	return err
+}
+
+// SearchAccounts returns the accounts with an LFID that match query by name or
+// by the start of their username. Its query has no email clause and it asks
+// Auth0 for no email field. The query is never logged by this service: it is
+// free text that can contain names.
+func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, limit int) ([]model.UserAccountMatch, error) {
+	terms, err := parseUserAccountSearchTerms(query)
+	if err != nil {
+		return nil, err
+	}
+	limit = clampUserSearchLimit(limit)
+
+	m2mToken, err := s.search.tokens.GetToken(ctx)
+	if err != nil {
+		// The wrapped error can carry the token endpoint's response body, so it
+		// is logged here and never returned to the caller.
+		slog.ErrorContext(ctx, "failed to get M2M token for user account search", "error", err)
+		return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
+	}
+
+	users, err := s.search.fetchFields(ctx, m2mToken,
+		buildPrefixSearchQuery(terms, userAccountSearchQueryFields), userAccountSearchFields, limit*userSearchFetchFactor)
+	if err != nil {
+		return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
+	}
+
+	// As in SearchUsers, the unranked prefix page can miss a short exact LFID.
+	// Here the exact lookup is by username only, and best effort.
+	if len(terms) == 1 {
+		exact, errExact := s.search.fetchFields(ctx, m2mToken,
+			buildExactUsernameQuery(terms[0]), userAccountSearchFields, userSearchExactFetchSize)
+		if errExact != nil {
+			slog.WarnContext(ctx, "exact user lookup failed, using prefix results only")
+		} else {
+			users = mergeAuth0Users(exact, users)
+		}
+	}
+
+	// The shared ranking has email steps. No email takes part in this search,
+	// even if Auth0 returned one.
+	results := toUserSearchResults(users)
+	for i := range results {
+		results[i].Email = ""
+	}
+	results = rankUserSearchResults(results, terms)
+	if len(results) > limit {
+		results = results[:limit]
+	}
+
+	matches := make([]model.UserAccountMatch, len(results))
+	for i, result := range results {
+		matches[i] = model.UserAccountMatch{Username: result.Username, Name: result.Name}
+	}
+
+	slog.InfoContext(ctx, "user account search",
+		"terms", len(terms),
+		"results", len(matches),
+	)
+	return matches, nil
+}
+
+// fetch runs one Management API user search for user.search. A failure is
+// reported with a fixed message: the upstream body can echo the query.
 func (s *userSearch) fetch(ctx context.Context, m2mToken, q string, perPage int) ([]Auth0User, error) {
+	return s.fetchFields(ctx, m2mToken, q, userSearchFields, perPage)
+}
+
+// fetchFields runs one Management API user search that returns the given
+// fields of each user. A failure is reported with a fixed message: the
+// upstream body can echo the query.
+func (s *userSearch) fetchFields(ctx context.Context, m2mToken, q, fields string, perPage int) ([]Auth0User, error) {
 	endpoint := fmt.Sprintf("https://%s/api/v2/users?q=%s&search_engine=v3&per_page=%d&fields=%s&include_fields=true",
 		s.domain,
 		url.QueryEscape(q),
 		perPage,
-		url.QueryEscape(userSearchFields),
+		url.QueryEscape(fields),
 	)
 
 	var users []Auth0User
@@ -307,17 +430,28 @@ func escapeLucene(term string) string {
 // linked database identity is found by typing it exactly, through
 // buildExactUserSearchQuery.
 func buildUserSearchQuery(terms []string) string {
+	return buildPrefixSearchQuery(terms, userSearchQueryFields)
+}
+
+// buildPrefixSearchQuery builds the query described at buildUserSearchQuery
+// over the given fields: each term must match, as a prefix, at least one of
+// them. The email-only rule for a term containing "@" applies only when email
+// is one of the fields.
+func buildPrefixSearchQuery(terms, fields []string) string {
+	searchesEmail := slices.Contains(fields, "email")
+
 	clauses := make([]string, 0, len(terms)+1)
 	for _, term := range terms {
 		escaped := escapeLucene(term)
-		if strings.Contains(term, "@") {
+		if searchesEmail && strings.Contains(term, "@") {
 			clauses = append(clauses, "email:"+escaped+"*")
 			continue
 		}
-		clauses = append(clauses, fmt.Sprintf(
-			"(name:%[1]s* OR given_name:%[1]s* OR family_name:%[1]s* OR username:%[1]s* OR email:%[1]s*)",
-			escaped,
-		))
+		matches := make([]string, len(fields))
+		for i, field := range fields {
+			matches[i] = field + ":" + escaped + "*"
+		}
+		clauses = append(clauses, "("+strings.Join(matches, " OR ")+")")
 	}
 	clauses = append(clauses, fmt.Sprintf("identities.connection:%q", constants.Auth0UsernamePasswordConnection))
 	return strings.Join(clauses, " AND ")
@@ -334,12 +468,18 @@ func buildExactUserSearchQuery(terms []string) (string, bool) {
 	if strings.Contains(terms[0], "@") {
 		return fmt.Sprintf("email:%s AND identities.connection:%q", escaped, constants.Auth0UsernamePasswordConnection), true
 	}
-	// An LFID can live in a linked database identity while the root username
-	// belongs to another primary account, so both fields are searched. The
-	// identity id is quoted: it is matched as an exact value, so a numeric-looking
-	// LFID is not read as a number.
+	return buildExactUsernameQuery(terms[0]), true
+}
+
+// buildExactUsernameQuery builds the lookup of one exact LFID.
+//
+// An LFID can live in a linked database identity while the root username
+// belongs to another primary account, so both fields are searched. The
+// identity id is quoted: it is matched as an exact value, so a numeric-looking
+// LFID is not read as a number.
+func buildExactUsernameQuery(term string) string {
 	return fmt.Sprintf(`(username:%[1]s OR identities.user_id:"%[1]s") AND identities.connection:%[2]q`,
-		escaped, constants.Auth0UsernamePasswordConnection), true
+		escapeLucene(term), constants.Auth0UsernamePasswordConnection)
 }
 
 // toUserSearchResults maps Auth0 users to search results, keeping only accounts

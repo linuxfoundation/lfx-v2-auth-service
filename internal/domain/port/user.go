@@ -33,6 +33,16 @@ type UserSearcher interface {
 	SearchUsers(ctx context.Context, subjectToken, query string, limit int) ([]model.UserSearchResult, error)
 }
 
+// UserAccountSearcher searches accounts by name or by the start of a username
+// for trusted internal services. Unlike UserSearcher it authorizes no caller,
+// and it never searches email addresses.
+type UserAccountSearcher interface {
+	// ValidateAccountQuery returns a Validation error for a query that
+	// SearchAccounts would refuse, without calling the identity provider.
+	ValidateAccountQuery(query string) error
+	SearchAccounts(ctx context.Context, query string, limit int) ([]model.UserAccountMatch, error)
+}
+
 // UserWriter defines the behavior of the user writer
 type UserWriter interface {
 	UpdateUser(ctx context.Context, user *model.User) (*model.User, error)

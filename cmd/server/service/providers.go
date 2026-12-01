@@ -469,6 +469,8 @@ func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[stri
 		constants.PasswordResetLinkSubject:            messageHandlerService.HandleMessage,
 		constants.ImpersonationTokenExchangeSubject:   messageHandlerService.HandleMessage,
 		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
+		constants.UserAccountReadSubject:              messageHandlerService.HandleMessage,
+		constants.UserAccountSearchSubject:            messageHandlerService.HandleMessage,
 	}
 }
 
@@ -504,6 +506,15 @@ func QueueSubscriptions(ctx context.Context) error {
 		auth0Domain := os.Getenv(constants.Auth0DomainEnvKey)
 		if auth0Domain == "" {
 			auth0Domain = fmt.Sprintf("%s.auth0.com", os.Getenv(constants.Auth0TenantEnvKey))
+		}
+
+		// Built apart from the impersonation flow: the account search
+		// authorizes no caller, so it does not need it.
+		userAccountSearcher, errAccountSearcher := auth0.NewUserAccountSearcher(ctx, auth0Domain)
+		if errAccountSearcher != nil {
+			slog.WarnContext(ctx, "user account search unavailable", "error", errAccountSearcher)
+		} else {
+			opts = append(opts, service.WithUserAccountSearcherForMessageHandler(userAccountSearcher))
 		}
 
 		impersonationFlow, err := auth0.NewImpersonationFlow(ctx, auth0Domain)

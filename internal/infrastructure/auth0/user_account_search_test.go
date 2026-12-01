@@ -1,0 +1,420 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package auth0
+
+import (
+	"bytes"
+	"context"
+	stderrors "errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"testing"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
+)
+
+const lfidClause = ` AND identities.connection:"Username-Password-Authentication"`
+
+// recordingAuthorizer is a subjectAuthorizer that counts its calls.
+type recordingAuthorizer struct {
+	calls int
+	err   error
+}
+
+func (r *recordingAuthorizer) authorizeSubject(context.Context, string) (string, error) {
+	r.calls++
+	return "auth0|admin", r.err
+}
+
+// newTestAccountSearch builds the account search and, over the same client,
+// the user search of impersonators with the given authorizer.
+func newTestAccountSearch(api http.RoundTripper, authorizer *recordingAuthorizer) (*userAccountSearch, *userSearch) {
+	search := &userSearch{
+		domain:     testImpersonationDomain,
+		authorizer: authorizer,
+		tokens:     searchTokenSource{token: "m2m-token"},
+		httpClient: newUserSearchHTTPClient(api),
+	}
+	return &userAccountSearch{search: search}, search
+}
+
+// sentQueries returns the q parameter of every request, in order.
+func (f *fakeManagementAPI) sentQueries() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	queries := make([]string, len(f.requests))
+	for i, req := range f.requests {
+		queries[i] = req.URL.Query().Get("q")
+	}
+	return queries
+}
+
+func usernames(matches []model.UserAccountMatch) string {
+	names := make([]string, len(matches))
+	for i, match := range matches {
+		names[i] = match.Username
+	}
+	return strings.Join(names, ",")
+}
+
+// The account search sends its own query, which names no email, and
+// user.search still sends the query it always sent.
+func TestSearchAccounts_Queries(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{
+			// "jo" is too short to be a term, and a one-term query also looks
+			// the exact username up.
+			name:  "jo doe",
+			query: "jo doe",
+			want: []string{
+				`(name:doe* OR given_name:doe* OR family_name:doe* OR username:doe*)` + lfidClause,
+				`(username:doe OR identities.user_id:"doe")` + lfidClause,
+			},
+		},
+		{
+			name:  "jdoe",
+			query: "jdoe",
+			want: []string{
+				`(name:jdoe* OR given_name:jdoe* OR family_name:jdoe* OR username:jdoe*)` + lfidClause,
+				`(username:jdoe OR identities.user_id:"jdoe")` + lfidClause,
+			},
+		},
+		{
+			name:  "terms are AND-ed",
+			query: "Joan Doe",
+			want: []string{
+				`(name:joan* OR given_name:joan* OR family_name:joan* OR username:joan*)` +
+					` AND (name:doe* OR given_name:doe* OR family_name:doe* OR username:doe*)` + lfidClause,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &fakeManagementAPI{body: `[]`}
+			accounts, _ := newTestAccountSearch(api, &recordingAuthorizer{})
+
+			if _, err := accounts.SearchAccounts(context.Background(), tt.query, 10); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := api.sentQueries(); strings.Join(got, "\n") != strings.Join(tt.want, "\n") {
+				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
+			}
+			for _, req := range api.requests {
+				if fields := req.URL.Query().Get("fields"); fields != "user_id,username,name,given_name,family_name,identities" {
+					t.Errorf("unexpected fields: %s", fields)
+				}
+				if strings.Contains(req.URL.RawQuery, "email") {
+					t.Errorf("the account search must not name an email: %s", req.URL.RawQuery)
+				}
+			}
+		})
+	}
+
+	t.Run("user.search is unchanged", func(t *testing.T) {
+		api := &fakeManagementAPI{body: `[]`}
+		_, search := newTestAccountSearch(api, &recordingAuthorizer{})
+
+		if _, err := search.SearchUsers(context.Background(), "token", "jdoe", 10); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		want := []string{
+			`(name:jdoe* OR given_name:jdoe* OR family_name:jdoe* OR username:jdoe* OR email:jdoe*)` + lfidClause,
+			`(username:jdoe OR identities.user_id:"jdoe")` + lfidClause,
+		}
+		if got := api.sentQueries(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		for _, req := range api.requests {
+			if fields := req.URL.Query().Get("fields"); fields != "user_id,username,name,given_name,family_name,email,email_verified,identities" {
+				t.Errorf("unexpected fields: %s", fields)
+			}
+		}
+	})
+}
+
+// Only user.search verifies a caller, so the two must never be confused: the
+// account search never asks the authorizer, and user.search asks it before it
+// looks at the query or calls Auth0.
+func TestSearchAccounts_Authorization(t *testing.T) {
+	t.Run("the account search never authorizes", func(t *testing.T) {
+		authorizer := &recordingAuthorizer{}
+		accounts, _ := newTestAccountSearch(&fakeManagementAPI{body: `[]`}, authorizer)
+
+		for _, query := range []string{"jdoe", "joan doe", "jo", "jdoe@example.test"} {
+			_, _ = accounts.SearchAccounts(context.Background(), query, 10)
+			_ = accounts.ValidateAccountQuery(query)
+		}
+		if authorizer.calls != 0 {
+			t.Fatalf("the authorizer was asked %d times", authorizer.calls)
+		}
+	})
+
+	t.Run("user.search authorizes before it validates the query", func(t *testing.T) {
+		api := &fakeManagementAPI{body: `[]`}
+		authorizer := &recordingAuthorizer{err: errors.NewUnauthorized("invalid subject_token")}
+		_, search := newTestAccountSearch(api, authorizer)
+
+		_, err := search.SearchUsers(context.Background(), "bad-token", "jo", 10)
+
+		// The refusal is the authorizer's: the malformed query was not looked at.
+		var unauthorized errors.Unauthorized
+		if !stderrors.As(err, &unauthorized) {
+			t.Fatalf("expected Unauthorized, got %T: %v", err, err)
+		}
+		if authorizer.calls != 1 || api.count() != 0 {
+			t.Fatalf("authorizer calls = %d (want 1), Auth0 calls = %d (want 0)", authorizer.calls, api.count())
+		}
+	})
+
+	t.Run("user.search always authorizes", func(t *testing.T) {
+		authorizer := &recordingAuthorizer{}
+		_, search := newTestAccountSearch(&fakeManagementAPI{body: `[]`}, authorizer)
+
+		for i, query := range []string{"jdoe", "joan doe", "jo", "jdoe@example.test"} {
+			_, _ = search.SearchUsers(context.Background(), "token", query, 10)
+			if authorizer.calls != i+1 {
+				t.Fatalf("user.search(%q): authorizer calls = %d, want %d", query, authorizer.calls, i+1)
+			}
+		}
+	})
+}
+
+func TestSearchAccounts_Results(t *testing.T) {
+	var many []string
+	for i := range 45 {
+		many = append(many, userJSON(fmt.Sprintf("jdoe%02d", i)))
+	}
+
+	tests := []struct {
+		name  string
+		api   *fakeManagementAPI
+		query string
+		limit int
+		want  string
+		// userSearchFinds is what user.search finds for the same query: the
+		// control that the fake tells the two queries apart.
+		userSearchFinds string
+	}{
+		{name: "no match", api: &fakeManagementAPI{body: `[]`}, query: "nobody"},
+		{
+			name:  "a limit above the cap returns 20",
+			api:   &fakeManagementAPI{body: "[" + strings.Join(many, ",") + "]"},
+			query: "joan doe",
+			limit: 50,
+			want:  "jdoe00,jdoe01,jdoe02,jdoe03,jdoe04,jdoe05,jdoe06,jdoe07,jdoe08,jdoe09,jdoe10,jdoe11,jdoe12,jdoe13,jdoe14,jdoe15,jdoe16,jdoe17,jdoe18,jdoe19",
+		},
+		{
+			name: "an account with no LFID is left out",
+			api: &fakeManagementAPI{body: `[
+				{"user_id":"github|9","username":"joan-gh","name":"Joan Doe","identities":[{"connection":"github","user_id":"9"}]},
+				` + userJSON("jdoe") + `]`},
+			query: "joan doe",
+			want:  "jdoe",
+		},
+		{
+			// The fake finds this account only through an email clause.
+			name: "an account that matches by its email only is not found",
+			api: &fakeManagementAPI{respond: func(q string) (int, string) {
+				if strings.Contains(q, "email:joan") {
+					return http.StatusOK, "[" + userJSON("zed") + "]"
+				}
+				return http.StatusOK, "[]"
+			}},
+			query:           "joan",
+			userSearchFinds: "zed",
+		},
+		{
+			// With the email steps of user.search, zed would come second.
+			name: "ranks exact username, username prefix, then the rest, without the email",
+			api: &fakeManagementAPI{body: `[
+				{"user_id":"auth0|1","name":"Joan Z","email":"joan@example.test","email_verified":true,"identities":[{"connection":"Username-Password-Authentication","user_id":"zed"}]},
+				{"user_id":"auth0|2","name":"Joan A","identities":[{"connection":"Username-Password-Authentication","user_id":"abe"}]},
+				{"user_id":"auth0|3","name":"Other","identities":[{"connection":"Username-Password-Authentication","user_id":"joanna"}]},
+				{"user_id":"auth0|4","name":"Other","identities":[{"connection":"Username-Password-Authentication","user_id":"joan"}]}
+			]`},
+			query: "joan",
+			want:  "joan,joanna,abe,zed",
+		},
+		{
+			name: "a failed exact lookup falls back to the prefix page",
+			api: &fakeManagementAPI{respond: func(q string) (int, string) {
+				if strings.HasPrefix(q, "(username:joan OR") {
+					return http.StatusServiceUnavailable, "{}"
+				}
+				return http.StatusOK, "[" + userJSON("joanna") + "]"
+			}},
+			query: "joan",
+			want:  "joanna",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts, search := newTestAccountSearch(tt.api, &recordingAuthorizer{})
+
+			got, err := accounts.SearchAccounts(context.Background(), tt.query, tt.limit)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if usernames(got) != tt.want {
+				t.Fatalf("got %q, want %q", usernames(got), tt.want)
+			}
+
+			if tt.userSearchFinds != "" {
+				users, err := search.SearchUsers(context.Background(), "token", tt.query, tt.limit)
+				if err != nil || len(users) != 1 || users[0].Username != tt.userSearchFinds {
+					t.Fatalf("control: user.search got %+v, err %v", users, err)
+				}
+			}
+		})
+	}
+}
+
+// A refused query never reaches Auth0, and ValidateAccountQuery refuses the
+// same queries as the search.
+func TestSearchAccounts_RefusedQueries(t *testing.T) {
+	for _, query := range []string{"jdoe@example.test", "jdoe@exa", "jo", "", "aaa bbb ccc ddd eee"} {
+		t.Run(query, func(t *testing.T) {
+			api := &fakeManagementAPI{body: `[]`}
+			accounts, _ := newTestAccountSearch(api, &recordingAuthorizer{})
+
+			var validation errors.Validation
+			if _, err := accounts.SearchAccounts(context.Background(), query, 10); !stderrors.As(err, &validation) {
+				t.Fatalf("SearchAccounts: expected a validation error, got %v", err)
+			}
+			if err := accounts.ValidateAccountQuery(query); !stderrors.As(err, &validation) {
+				t.Fatalf("ValidateAccountQuery: expected a validation error, got %v", err)
+			}
+			if api.count() != 0 {
+				t.Fatalf("a refused query must not reach Auth0")
+			}
+		})
+	}
+
+	accounts, _ := newTestAccountSearch(&fakeManagementAPI{}, &recordingAuthorizer{})
+	if err := accounts.ValidateAccountQuery("joan doe"); err != nil {
+		t.Fatalf("ValidateAccountQuery refused a valid query: %v", err)
+	}
+}
+
+func TestSearchAccounts_UpstreamFailure(t *testing.T) {
+	failing := map[string]http.RoundTripper{
+		"throttled":   &fakeManagementAPI{status: http.StatusTooManyRequests, body: `{"message":"too many requests for joan"}`},
+		"unavailable": &fakeManagementAPI{status: http.StatusServiceUnavailable, body: `{"message":"query joan timed out"}`},
+		"timed out": roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+		// Never reached: this case has no token to send.
+		"no token": &fakeManagementAPI{body: `[]`},
+	}
+
+	for name, api := range failing {
+		t.Run(name, func(t *testing.T) {
+			accounts, search := newTestAccountSearch(api, &recordingAuthorizer{})
+			if name == "no token" {
+				search.tokens = searchTokenSource{err: stderrors.New("boom: client_secret rejected")}
+			}
+
+			_, err := accounts.SearchAccounts(context.Background(), "joan", 10)
+
+			var unavailable errors.ServiceUnavailable
+			if !stderrors.As(err, &unavailable) {
+				t.Fatalf("expected ServiceUnavailable, got %T: %v", err, err)
+			}
+			if err.Error() != "user account search is unavailable" {
+				t.Fatalf("the error must be the fixed text, got %q", err.Error())
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// searchMessage is a request on the account search subject.
+type searchMessage struct{ data string }
+
+func (m searchMessage) Subject() string      { return constants.UserAccountSearchSubject }
+func (m searchMessage) Data() []byte         { return []byte(m.data) }
+func (m searchMessage) Respond([]byte) error { return nil }
+
+// The subject from request to reply, over this adapter, with logging at debug
+// and spans recorded: no log line and no span holds the query or what it
+// found.
+func TestSearchAccounts_SubjectReplies(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+
+	joan := `{"user_id":"auth0|1","username":"jmarker","name":"Joan Marker","identities":[{"connection":"Username-Password-Authentication","user_id":"jmarker"}]}`
+	tests := []struct {
+		name      string
+		payload   string
+		api       *fakeManagementAPI
+		wantReply string
+		wantCalls int
+	}{
+		{name: "a full name", payload: `{"query":"Joan Marker"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 1},
+		{name: "one given name", payload: `{"query":"joan"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 2},
+		{name: "a username prefix", payload: `{"query":"jmar"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 2},
+		{name: "a query with an at sign", payload: `{"query":"jmarker@example.test"}`, api: &fakeManagementAPI{}, wantReply: `{"success":false,"error":"invalid request"}`},
+		{name: "a two-letter query", payload: `{"query":"jm"}`, api: &fakeManagementAPI{}, wantReply: `{"success":false,"error":"invalid request"}`},
+		{name: "no match", payload: `{"query":"marker"}`, api: &fakeManagementAPI{body: `[]`}, wantReply: `{"success":true,"users":[]}`, wantCalls: 2},
+		{name: "Auth0 fails", payload: `{"query":"joan marker"}`, api: &fakeManagementAPI{status: http.StatusBadRequest, body: `{"message":"invalid query for marker"}`}, wantReply: `{"success":false,"error":"user account search is unavailable"}`, wantCalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts, search := newTestAccountSearch(tt.api, &recordingAuthorizer{})
+			search.httpClient = newUserSearchHTTPClient(tt.api, otelhttp.WithTracerProvider(provider))
+			handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountSearcherForMessageHandler(accounts))
+
+			reply, err := handler.SearchUserAccounts(context.Background(), searchMessage{data: tt.payload})
+			if err != nil {
+				t.Fatalf("handler must reply, not return an error: %v", err)
+			}
+			if string(reply) != tt.wantReply {
+				t.Fatalf("reply = %s, want %s", reply, tt.wantReply)
+			}
+			if tt.api.count() != tt.wantCalls {
+				t.Fatalf("Auth0 was called %d times, want %d", tt.api.count(), tt.wantCalls)
+			}
+		})
+	}
+
+	got := logs.String()
+	for _, absent := range []string{"marker", "Marker", "joan", "Joan", "jmar"} {
+		if strings.Contains(got, absent) {
+			t.Errorf("logs hold %q:\n%s", absent, got)
+		}
+	}
+	// The record of a search holds the number of terms and of results, and no caller.
+	if !strings.Contains(got, `"msg":"user account search","terms":2,"results":1}`) {
+		t.Errorf("expected the search record with its two counts, got:\n%s", got)
+	}
+	if n := len(recorder.Ended()); n != 0 {
+		t.Errorf("expected no span for the search requests, got %d", n)
+	}
+}

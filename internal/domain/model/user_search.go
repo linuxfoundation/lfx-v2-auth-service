@@ -13,3 +13,10 @@ type UserSearchResult struct {
 	// unverified address a user typed at signup is never surfaced.
 	Email string `json:"email,omitempty"`
 }
+
+// UserAccountMatch is the minimal view of a user returned by the account
+// search for trusted internal services. It carries no user ID and no email.
+type UserAccountMatch struct {
+	Username string
+	Name     string
+}

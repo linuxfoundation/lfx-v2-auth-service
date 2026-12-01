@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 )
 
 // okMessageHandler implements port.MessageHandler by answering "ok" from every
@@ -39,6 +40,14 @@ func (okMessageHandler) ListIdentities(context.Context, port.TransportMessenger)
 }
 
 func (okMessageHandler) SearchUsers(context.Context, port.TransportMessenger) ([]byte, error) {
+	return okReply()
+}
+
+func (okMessageHandler) GetUserAccount(context.Context, port.TransportMessenger) ([]byte, error) {
+	return okReply()
+}
+
+func (okMessageHandler) SearchUserAccounts(context.Context, port.TransportMessenger) ([]byte, error) {
 	return okReply()
 }
 
@@ -116,7 +125,9 @@ func TestEverySubscribedSubjectHasAHandler(t *testing.T) {
 		})
 	}
 
-	require.Len(t, subscriptions, 17)
+	require.Len(t, subscriptions, 19)
+	require.Contains(t, subscriptions, constants.UserAccountReadSubject)
+	require.Contains(t, subscriptions, constants.UserAccountSearchSubject)
 }
 
 // A subject HandleMessage routes and the service does not subscribe to never

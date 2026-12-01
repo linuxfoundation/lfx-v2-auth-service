@@ -48,6 +48,9 @@ func (mhs *MessageHandlerService) handlers() map[string]func(ctx context.Context
 		// impersonation
 		constants.ImpersonationTokenExchangeSubject: mhs.messageHandler.ImpersonateUser,
 		constants.UserSearchSubject:                 mhs.messageHandler.SearchUsers,
+		// account lookup for trusted internal services
+		constants.UserAccountReadSubject:   mhs.messageHandler.GetUserAccount,
+		constants.UserAccountSearchSubject: mhs.messageHandler.SearchUserAccounts,
 	}
 }
 

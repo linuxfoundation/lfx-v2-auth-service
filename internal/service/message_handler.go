@@ -55,6 +55,14 @@ type messageHandlerOrchestrator struct {
 	userSearcher     port.UserSearcher
 	eventPublisher   port.EventPublisher
 	aliasManager     port.AliasManager
+	// userAccountSearcher is apart from userSearcher on purpose: it serves a
+	// subject that verifies no caller.
+	userAccountSearcher port.UserAccountSearcher
+	// userAccountLimiter and userAccountTimeout bound the account read and the
+	// account search (see user_account.go). The timeout is a field rather than
+	// the constant so tests need not wait for it.
+	userAccountLimiter *userAccountLimiter
+	userAccountTimeout time.Duration
 }
 
 // MessageHandlerOrchestratorOption defines a function type for setting options
@@ -113,6 +121,13 @@ func WithImpersonatorForMessageHandler(impersonator port.Impersonator) MessageHa
 func WithUserSearcherForMessageHandler(userSearcher port.UserSearcher) MessageHandlerOrchestratorOption {
 	return func(m *messageHandlerOrchestrator) {
 		m.userSearcher = userSearcher
+	}
+}
+
+// WithUserAccountSearcherForMessageHandler sets the user account searcher for the message handler orchestrator
+func WithUserAccountSearcherForMessageHandler(userAccountSearcher port.UserAccountSearcher) MessageHandlerOrchestratorOption {
+	return func(m *messageHandlerOrchestrator) {
+		m.userAccountSearcher = userAccountSearcher
 	}
 }
 
@@ -1428,7 +1443,10 @@ func (m *messageHandlerOrchestrator) AddAlias(ctx context.Context, msg port.Tran
 
 // NewMessageHandlerOrchestrator creates a new message handler orchestrator using the option pattern
 func NewMessageHandlerOrchestrator(opts ...MessageHandlerOrchestratorOption) port.MessageHandler {
-	m := &messageHandlerOrchestrator{}
+	m := &messageHandlerOrchestrator{
+		userAccountLimiter: newUserAccountLimiter(),
+		userAccountTimeout: userAccountTimeout,
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
