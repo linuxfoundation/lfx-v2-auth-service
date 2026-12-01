@@ -4,6 +4,7 @@
 package auth0
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
@@ -374,4 +375,27 @@ func TestAuth0User_ToUser(t *testing.T) {
 			tt.validate(t, user)
 		})
 	}
+}
+
+// TestAuth0User_ToUser_CarriesBlockedAndNickname verifies that the root
+// nickname and the administrator block reach the domain user, and that a
+// record with no blocked field reads as not blocked rather than unknown.
+func TestAuth0User_ToUser_CarriesBlockedAndNickname(t *testing.T) {
+	var blockedUser Auth0User
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"user_id":"auth0|jdoe","nickname":"nick","blocked":true,"identities":[]}`), &blockedUser))
+
+	user := blockedUser.ToUser()
+	require.NotNil(t, user.Blocked)
+	assert.True(t, *user.Blocked)
+	assert.Equal(t, "nick", user.Nickname)
+
+	var neverBlockedUser Auth0User
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"user_id":"auth0|jdoe","nickname":"nick","identities":[]}`), &neverBlockedUser))
+
+	user = neverBlockedUser.ToUser()
+	require.NotNil(t, user.Blocked)
+	assert.False(t, *user.Blocked)
+	assert.Equal(t, "nick", user.Nickname)
 }

@@ -7,10 +7,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/converters"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
@@ -1693,5 +1696,43 @@ func TestUserMetadata_Patch_Idempotency(t *testing.T) {
 	}
 	if copy1.OrganizationDomain == nil || copy2.OrganizationDomain == nil || *copy1.OrganizationDomain != *copy2.OrganizationDomain {
 		t.Errorf("OrganizationDomain fields don't match after multiple patches")
+	}
+}
+
+// TestUser_InternalAccountFieldsAreNeverSerialised verifies that the nickname
+// and the administrator block can neither be supplied through a JSON or YAML
+// body nor leave the service in one.
+func TestUser_InternalAccountFieldsAreNeverSerialised(t *testing.T) {
+	var fromJSON User
+	if err := json.Unmarshal([]byte(`{"user_id":"auth0|jdoe","blocked":true,"nickname":"x"}`), &fromJSON); err != nil {
+		t.Fatalf("unmarshal JSON: %v", err)
+	}
+	if fromJSON.Blocked != nil || fromJSON.Nickname != "" {
+		t.Errorf("JSON input set Blocked=%v Nickname=%q, want neither", fromJSON.Blocked, fromJSON.Nickname)
+	}
+
+	var fromYAML User
+	if err := yaml.Unmarshal([]byte("user_id: auth0|jdoe\nblocked: true\nnickname: x\n"), &fromYAML); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+	if fromYAML.Blocked != nil || fromYAML.Nickname != "" {
+		t.Errorf("YAML input set Blocked=%v Nickname=%q, want neither", fromYAML.Blocked, fromYAML.Nickname)
+	}
+
+	blocked := true
+	user := User{UserID: "auth0|jdoe", Blocked: &blocked, Nickname: "x"}
+
+	asJSON, err := json.Marshal(user)
+	if err != nil {
+		t.Fatalf("marshal JSON: %v", err)
+	}
+	asYAML, err := yaml.Marshal(user)
+	if err != nil {
+		t.Fatalf("marshal YAML: %v", err)
+	}
+	for _, out := range []string{string(asJSON), string(asYAML)} {
+		if strings.Contains(out, "blocked") || strings.Contains(out, "nickname") {
+			t.Errorf("serialized user holds an internal account field: %s", out)
+		}
 	}
 }

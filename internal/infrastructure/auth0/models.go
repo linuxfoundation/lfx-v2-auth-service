@@ -40,6 +40,12 @@ type Auth0User struct {
 	// LoginsCount is the number of logins Auth0 has recorded for the user. Read
 	// only by the fresh-stub delete guard; never written back.
 	LoginsCount int `json:"logins_count"`
+	// Nickname is the nickname of the record's primary login. Auth0 keeps the
+	// primary login's profile on the record itself, not in identities[].profileData.
+	Nickname string `json:"nickname"`
+	// Blocked is true when an administrator has blocked the user. Auth0 omits
+	// the field for a user who was never blocked, which decodes as false.
+	Blocked bool `json:"blocked"`
 }
 
 // Auth0AppMetadata represents the application-level metadata Auth0 stores on a user.
@@ -207,6 +213,8 @@ func (u *Auth0User) ToUser() *model.User {
 		identities = append(identities, identity)
 	}
 
+	blocked := u.Blocked
+
 	return &model.User{
 		UserID:       u.UserID,
 		Username:     u.Username,
@@ -216,6 +224,9 @@ func (u *Auth0User) ToUser() *model.User {
 		CreatedAt:    earliestCreatedAt(u.CreatedAt, u.LDAPCreatedAt),
 		// Carried so callers can refuse to treat an unverified root email as owned.
 		PrimaryEmailVerified: u.EmailVerified,
+		Nickname:             u.Nickname,
+		// Always set for Auth0, which has the state: nil means a provider without one.
+		Blocked: &blocked,
 	}
 }
 
