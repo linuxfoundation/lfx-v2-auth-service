@@ -446,6 +446,32 @@ func provisioningReplayWindow(ctx context.Context) time.Duration {
 	return window
 }
 
+// subjectSubscriptions returns every request/reply subject the service
+// subscribes to, with the function that receives its messages. It is a
+// function of its own so that a test can hold it against the subjects
+// HandleMessage routes: a subject missing from either one is never answered.
+func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[string]func(context.Context, port.TransportMessenger) {
+	return map[string]func(context.Context, port.TransportMessenger){
+		constants.UserMetadataUpdateSubject:           messageHandlerService.HandleMessage,
+		constants.UserEmailToUserSubject:              messageHandlerService.HandleMessage,
+		constants.UserEmailToSubSubject:               messageHandlerService.HandleMessage,
+		constants.UserUsernameToSubSubject:            messageHandlerService.HandleMessage,
+		constants.UserMetadataReadSubject:             messageHandlerService.HandleMessage,
+		constants.UserEmailReadSubject:                messageHandlerService.HandleMessage,
+		constants.UserEmailSetPrimarySubject:          messageHandlerService.HandleMessage,
+		constants.EmailLinkingSendVerificationSubject: messageHandlerService.HandleMessage,
+		constants.EmailLinkingVerifySubject:           messageHandlerService.HandleMessage,
+		constants.UserIdentityLinkSubject:             messageHandlerService.HandleMessage,
+		constants.UserIdentityUnlinkSubject:           messageHandlerService.HandleMessage,
+		constants.UserIdentityListSubject:             messageHandlerService.HandleMessage,
+		constants.UserAddAliasSubject:                 messageHandlerService.HandleMessage,
+		constants.PasswordUpdateSubject:               messageHandlerService.HandleMessage,
+		constants.PasswordResetLinkSubject:            messageHandlerService.HandleMessage,
+		constants.ImpersonationTokenExchangeSubject:   messageHandlerService.HandleMessage,
+		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
+	}
+}
+
 // QueueSubscriptions starts all NATS subscriptions with the provided dependencies
 func QueueSubscriptions(ctx context.Context) error {
 	slog.DebugContext(ctx, "starting NATS subscriptions")
@@ -506,25 +532,7 @@ func QueueSubscriptions(ctx context.Context) error {
 	}
 
 	// Start subscriptions for each subject
-	subjects := map[string]func(context.Context, port.TransportMessenger){
-		constants.UserMetadataUpdateSubject:           messageHandlerService.HandleMessage,
-		constants.UserEmailToUserSubject:              messageHandlerService.HandleMessage,
-		constants.UserEmailToSubSubject:               messageHandlerService.HandleMessage,
-		constants.UserUsernameToSubSubject:            messageHandlerService.HandleMessage,
-		constants.UserMetadataReadSubject:             messageHandlerService.HandleMessage,
-		constants.UserEmailReadSubject:                messageHandlerService.HandleMessage,
-		constants.UserEmailSetPrimarySubject:          messageHandlerService.HandleMessage,
-		constants.EmailLinkingSendVerificationSubject: messageHandlerService.HandleMessage,
-		constants.EmailLinkingVerifySubject:           messageHandlerService.HandleMessage,
-		constants.UserIdentityLinkSubject:             messageHandlerService.HandleMessage,
-		constants.UserIdentityUnlinkSubject:           messageHandlerService.HandleMessage,
-		constants.UserIdentityListSubject:             messageHandlerService.HandleMessage,
-		constants.UserAddAliasSubject:                 messageHandlerService.HandleMessage,
-		constants.PasswordUpdateSubject:               messageHandlerService.HandleMessage,
-		constants.PasswordResetLinkSubject:            messageHandlerService.HandleMessage,
-		constants.ImpersonationTokenExchangeSubject:   messageHandlerService.HandleMessage,
-		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
-	}
+	subjects := subjectSubscriptions(messageHandlerService)
 
 	for subject, handler := range subjects {
 		slog.DebugContext(ctx, "subscribing to NATS subject", "subject", subject)

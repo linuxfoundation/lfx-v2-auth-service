@@ -19,15 +19,11 @@ type MessageHandlerService struct {
 	messageHandler port.MessageHandler
 }
 
-// HandleMessage routes NATS messages to appropriate handlers
-func (mhs *MessageHandlerService) HandleMessage(ctx context.Context, msg port.TransportMessenger) {
-	start := time.Now()
-	subject := msg.Subject()
-	ctx = log.AppendCtx(ctx, slog.String("subject", subject))
-
-	slog.DebugContext(ctx, "handling NATS message")
-
-	handlers := map[string]func(ctx context.Context, msg port.TransportMessenger) ([]byte, error){
+// handlers returns the handler of every subject HandleMessage routes. It is a
+// function of its own so that a test can hold it against the subjects the
+// service subscribes to (see subjectSubscriptions).
+func (mhs *MessageHandlerService) handlers() map[string]func(ctx context.Context, msg port.TransportMessenger) ([]byte, error) {
+	return map[string]func(ctx context.Context, msg port.TransportMessenger) ([]byte, error){
 		// user read/write operations
 		constants.UserMetadataUpdateSubject:  mhs.messageHandler.UpdateUser,
 		constants.UserMetadataReadSubject:    mhs.messageHandler.GetUserMetadata,
@@ -53,8 +49,17 @@ func (mhs *MessageHandlerService) HandleMessage(ctx context.Context, msg port.Tr
 		constants.ImpersonationTokenExchangeSubject: mhs.messageHandler.ImpersonateUser,
 		constants.UserSearchSubject:                 mhs.messageHandler.SearchUsers,
 	}
+}
 
-	handler, ok := handlers[subject]
+// HandleMessage routes NATS messages to appropriate handlers
+func (mhs *MessageHandlerService) HandleMessage(ctx context.Context, msg port.TransportMessenger) {
+	start := time.Now()
+	subject := msg.Subject()
+	ctx = log.AppendCtx(ctx, slog.String("subject", subject))
+
+	slog.DebugContext(ctx, "handling NATS message")
+
+	handler, ok := mhs.handlers()[subject]
 	if !ok {
 		slog.WarnContext(ctx, "unknown subject")
 		mhs.respondWithError(ctx, msg, "unknown subject")
