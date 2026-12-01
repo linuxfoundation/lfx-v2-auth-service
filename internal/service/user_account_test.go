@@ -706,7 +706,14 @@ func TestSearchUserAccounts(t *testing.T) {
 			wantCalls: 1,
 			wantQuery: "jdoe",
 		},
-		{name: "an email address is refused", searcher: &mockAccountSearcher{}, payload: `{"query":"jdoe@example.test"}`, wantReply: replyInvalidRequest},
+		{
+			name:      "an email address is searched, and is in no reply",
+			searcher:  &mockAccountSearcher{matches: []model.UserAccountMatch{{Username: "jdoe", Name: "Jo Doe"}}},
+			payload:   `{"query":"jdoe@example.test"}`,
+			wantReply: `{"success":true,"users":[{"username":"jdoe","name":"Jo Doe"}]}`,
+			wantCalls: 1,
+			wantQuery: "jdoe@example.test",
+		},
 		{name: "a query the searcher refuses", searcher: &mockAccountSearcher{validateErr: tooFewCharacters}, payload: `{"query":"jo"}`, wantReply: replyInvalidRequest},
 		{name: "invalid JSON", searcher: &mockAccountSearcher{}, payload: `{`, wantReply: replyInvalidRequest},
 		{name: "invalid UTF-8", searcher: &mockAccountSearcher{}, payload: "{\"query\":\"jo\xffdoe\"}", wantReply: replyInvalidRequest},
@@ -792,7 +799,7 @@ func TestUserAccountLookup_SharesOneTokenBucket(t *testing.T) {
 
 	// An invalid request takes no token and waits for none.
 	require.Equal(t, replyInvalidRequest, readUserAccount(t, handler, `{}`))
-	require.Equal(t, replyInvalidRequest, searchUserAccounts(t, handler, `{"query":"jdoe@example.test"}`))
+	require.Equal(t, replyInvalidRequest, searchUserAccounts(t, handler, `{"query":"  "}`))
 	searcher.validateErr = errors.NewValidation("query needs at least one term of 3 or more characters")
 	require.Equal(t, replyInvalidRequest, search())
 	searcher.validateErr = nil

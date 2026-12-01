@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -61,7 +61,8 @@ const (
 	userSearchFields = "user_id,username,name,given_name,family_name,email,email_verified,identities"
 
 	// userAccountSearchFields limits the Auth0 response of the account search
-	// to what it returns or filters on. It asks for no email field.
+	// to what it returns or filters on. It asks for no email field: an email
+	// term is matched by Auth0 and nothing of it is read back.
 	userAccountSearchFields = "user_id,username,name,given_name,family_name,identities"
 )
 
@@ -69,10 +70,10 @@ const (
 // against, as a prefix.
 var userSearchQueryFields = []string{"name", "given_name", "family_name", "username", "email"}
 
-// userAccountSearchQueryFields are the fields a term of the account search is
-// matched against, as a prefix. email is deliberately not one of them: with it
-// the subject would find accounts by part of an email address, verified or
-// not.
+// userAccountSearchQueryFields are the fields a name term of the account
+// search is matched against, as a prefix. email is deliberately not one of
+// them: a name term must never find an account by part of an email address.
+// A term that holds "@" has a clause of its own (see userAccountEmailClause).
 var userAccountSearchQueryFields = []string{"name", "given_name", "family_name", "username"}
 
 // subjectAuthorizer verifies an impersonator's subject token and returns its subject.
@@ -195,22 +196,82 @@ type userAccountSearch struct {
 	search *userSearch
 }
 
-// isUserAccountSearchChar reports whether r may appear in a term of the
+// isUserAccountSearchChar reports whether r may appear in a name term of the
 // account search: what a name or an LFID holds. It is narrower than
-// isUserSearchChar, whose "+", "_" and "@" serve the email search of
-// user.search, which this search does not do.
+// isUserSearchChar, whose "+" and "_" serve email addresses.
 func isUserAccountSearchChar(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '\''
 }
 
-// parseUserAccountSearchTerms applies the term rules of user.search to a query
-// of the account search, with its own term characters, and refuses a query
-// that holds "@": the account search does not search email addresses.
+// parseUserAccountSearchTerms splits a query of the account search into terms
+// by the rules of user.search. A word that holds "@" is an email term and is
+// kept whole; any other word is a name term and is split further on the
+// characters a name cannot hold.
 func parseUserAccountSearchTerms(query string) ([]string, error) {
-	if strings.Contains(query, "@") {
-		return nil, errors.NewValidation("query must not contain @")
+	return searchTerms(query, func(lowered string) []string {
+		var fields []string
+		for _, word := range strings.FieldsFunc(lowered, func(r rune) bool { return !isUserSearchChar(r) }) {
+			if strings.Contains(word, "@") {
+				fields = append(fields, word)
+				continue
+			}
+			fields = append(fields, strings.FieldsFunc(word, func(r rune) bool { return !isUserAccountSearchChar(r) })...)
+		}
+		return fields
+	})
+}
+
+// isCompleteEmailAddress reports whether term is a whole, bare email address
+// with a dotted domain. It decides whether a term may match a linked
+// identity's email, which is matched exactly: it is a sanity gate, not a
+// security control.
+func isCompleteEmailAddress(term string) bool {
+	parsed, err := mail.ParseAddress(term)
+	if err != nil || !strings.EqualFold(parsed.Address, term) {
+		return false
 	}
-	return parseSearchTerms(query, isUserAccountSearchChar)
+	domain := term[strings.LastIndex(term, "@")+1:]
+	return strings.Contains(strings.Trim(domain, "."), ".")
+}
+
+// userAccountEmailClause builds the clause of an email term: a prefix match on
+// the root email, which Auth0 matches without regard to case, and, for a
+// complete address only, an exact match on the profile email of any linked
+// identity, passwordless or social. Auth0 cannot match identity emails
+// without regard to case, so the casings a provider commonly stores are
+// searched together (see emailCasingVariants). A partial address therefore
+// never matches a linked identity.
+//
+// The match is deliberately broad: this is a search for back-office use, not
+// a proof that an address belongs to an account, so neither a verified
+// address nor a passwordless identity is required. email_to_sub is the lookup
+// that requires verified ownership.
+func userAccountEmailClause(term string) string {
+	root := "email:" + escapeLucene(term) + "*"
+	if !isCompleteEmailAddress(term) {
+		return root
+	}
+
+	alternatives := []string{root}
+	for _, variant := range emailCasingVariants(term) {
+		alternatives = append(alternatives, "identities.profileData.email:"+quoteLuceneValue(variant))
+	}
+	return "(" + strings.Join(alternatives, " OR ") + ")"
+}
+
+// buildUserAccountSearchQuery builds the query of the account search: one
+// clause for each term, AND-ed, and the LFID connection clause.
+func buildUserAccountSearchQuery(terms []string) string {
+	clauses := make([]string, 0, len(terms)+1)
+	for _, term := range terms {
+		if strings.Contains(term, "@") {
+			clauses = append(clauses, userAccountEmailClause(term))
+			continue
+		}
+		clauses = append(clauses, prefixClause(escapeLucene(term), userAccountSearchQueryFields))
+	}
+	clauses = append(clauses, fmt.Sprintf("identities.connection:%q", constants.Auth0UsernamePasswordConnection))
+	return strings.Join(clauses, " AND ")
 }
 
 // ValidateAccountQuery reports whether SearchAccounts would refuse query,
@@ -220,10 +281,10 @@ func (s *userAccountSearch) ValidateAccountQuery(query string) error {
 	return err
 }
 
-// SearchAccounts returns the accounts with an LFID that match query by name or
-// by the start of their username. Its query has no email clause and it asks
-// Auth0 for no email field. The query is never logged by this service: it is
-// free text that can contain names.
+// SearchAccounts returns the accounts with an LFID that match query by name,
+// by the start of their username, or by an email address. It never returns an
+// email. The query is never logged by this service: it is free text that can
+// contain names and email addresses.
 func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, limit int) ([]model.UserAccountMatch, error) {
 	terms, err := parseUserAccountSearchTerms(query)
 	if err != nil {
@@ -239,16 +300,16 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 		return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
 	}
 
-	users, err := s.search.fetchFields(ctx, m2mToken,
-		buildPrefixSearchQuery(terms, userAccountSearchQueryFields), userAccountSearchFields, limit*userSearchFetchFactor)
+	users, err := s.search.fetchFields(ctx, m2mToken, buildUserAccountSearchQuery(terms), userAccountSearchFields, limit*userSearchFetchFactor)
 	if err != nil {
 		return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
 	}
 
 	// As in SearchUsers, the unranked prefix page can miss a short exact LFID.
-	// Here the exact lookup is by username only, and its failure fails the
-	// search: a caller must be able to tell a throttled search from a short list.
-	if len(terms) == 1 {
+	// Here the exact lookup is by username only, so an email term has none, and
+	// its failure fails the search: a caller must be able to tell a throttled
+	// search from a short list.
+	if len(terms) == 1 && !strings.Contains(terms[0], "@") {
 		exact, errExact := s.search.fetchFields(ctx, m2mToken,
 			buildExactUsernameQuery(terms[0]), userAccountSearchFields, userSearchExactFetchSize)
 		if errExact != nil {
@@ -257,8 +318,8 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 		users = mergeAuth0Users(usersWithUsername(exact, terms[0]), users)
 	}
 
-	// The shared ranking has email steps. No email takes part in this search,
-	// even if Auth0 returned one.
+	// The shared ranking has email steps. No email takes part in the order or
+	// in the result of this search.
 	results := toUserSearchResults(users)
 	for i := range results {
 		results[i].Email = ""
@@ -384,16 +445,19 @@ func isUserSearchChar(r rune) bool {
 // terms. Terms shorter than userSearchMinTermLength are dropped, since the user
 // is typically still typing them; at least one longer term must remain.
 func parseUserSearchTerms(input string) ([]string, error) {
-	return parseSearchTerms(input, isUserSearchChar)
+	return searchTerms(input, func(lowered string) []string {
+		return strings.FieldsFunc(lowered, func(r rune) bool { return !isUserSearchChar(r) })
+	})
 }
 
-// parseSearchTerms is parseUserSearchTerms for a given set of term characters.
-func parseSearchTerms(input string, isTermChar func(rune) bool) ([]string, error) {
+// searchTerms applies the rules of parseUserSearchTerms to the words that
+// split makes of the lowercased input.
+func searchTerms(input string, split func(lowered string) []string) ([]string, error) {
 	if utf8.RuneCountInString(input) > userSearchMaxQueryLength {
 		return nil, errors.NewValidation("query is too long")
 	}
 
-	fields := strings.FieldsFunc(strings.ToLower(input), func(r rune) bool { return !isTermChar(r) })
+	fields := split(strings.ToLower(input))
 	if len(fields) > userSearchMaxRawFields {
 		return nil, errors.NewValidation("query has too many words")
 	}
@@ -449,31 +513,27 @@ func escapeLucene(term string) string {
 // linked database identity is found by typing it exactly, through
 // buildExactUserSearchQuery.
 func buildUserSearchQuery(terms []string) string {
-	return buildPrefixSearchQuery(terms, userSearchQueryFields)
-}
-
-// buildPrefixSearchQuery builds the query described at buildUserSearchQuery
-// over the given fields: each term must match, as a prefix, at least one of
-// them. The email-only rule for a term containing "@" applies only when email
-// is one of the fields.
-func buildPrefixSearchQuery(terms, fields []string) string {
-	searchesEmail := slices.Contains(fields, "email")
-
 	clauses := make([]string, 0, len(terms)+1)
 	for _, term := range terms {
 		escaped := escapeLucene(term)
-		if searchesEmail && strings.Contains(term, "@") {
+		if strings.Contains(term, "@") {
 			clauses = append(clauses, "email:"+escaped+"*")
 			continue
 		}
-		matches := make([]string, len(fields))
-		for i, field := range fields {
-			matches[i] = field + ":" + escaped + "*"
-		}
-		clauses = append(clauses, "("+strings.Join(matches, " OR ")+")")
+		clauses = append(clauses, prefixClause(escaped, userSearchQueryFields))
 	}
 	clauses = append(clauses, fmt.Sprintf("identities.connection:%q", constants.Auth0UsernamePasswordConnection))
 	return strings.Join(clauses, " AND ")
+}
+
+// prefixClause builds the clause of one escaped term: a prefix match on at
+// least one of fields.
+func prefixClause(escaped string, fields []string) string {
+	matches := make([]string, len(fields))
+	for i, field := range fields {
+		matches[i] = field + ":" + escaped + "*"
+	}
+	return "(" + strings.Join(matches, " OR ") + ")"
 }
 
 // buildExactUserSearchQuery builds the lookup for a query that is a single

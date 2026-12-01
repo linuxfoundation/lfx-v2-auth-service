@@ -41,9 +41,9 @@ type UserAccountReader interface {
 	SearchUser(ctx context.Context, user *model.User, criteria string) (*model.User, error)
 }
 
-// UserAccountSearcher searches accounts by name or by the start of a username
-// for trusted internal services. Unlike UserSearcher it authorizes no caller,
-// and it never searches email addresses.
+// UserAccountSearcher searches accounts by name, by the start of a username or
+// by email address, for trusted internal services. Unlike UserSearcher it
+// authorizes no caller, and it never returns an email.
 type UserAccountSearcher interface {
 	// ValidateAccountQuery returns a Validation error for a query that
 	// SearchAccounts would refuse, without calling the identity provider.

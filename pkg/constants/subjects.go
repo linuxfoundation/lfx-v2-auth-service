@@ -80,9 +80,10 @@ const (
 	// The subject is of the form: lfx.auth-service.user_account.read
 	UserAccountReadSubject = "lfx.auth-service.user_account.read"
 
-	// UserAccountSearchSubject is the subject for finding accounts by name or by
-	// the start of an LF username. It is for trusted internal services: no token
-	// is verified, so the calling service authorizes the person.
+	// UserAccountSearchSubject is the subject for finding accounts by name, by
+	// the start of an LF username or by email address. It is for trusted
+	// internal services: no token is verified, so the calling service
+	// authorizes the person.
 	// The request and reply types are in pkg/api.
 	// The subject is of the form: lfx.auth-service.user_account.search
 	UserAccountSearchSubject = "lfx.auth-service.user_account.search"

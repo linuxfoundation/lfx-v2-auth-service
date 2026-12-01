@@ -74,7 +74,43 @@ func TestSearchAccounts_Queries(t *testing.T) {
 		name  string
 		query string
 		want  []string
+		// emailTerm says the query holds an email term, so it names an email.
+		emailTerm bool
 	}{
+		{
+			// A partial address matches the root email only, and an email
+			// term has no exact username lookup.
+			name:      "a partial email address",
+			query:     "JDoe@Exa",
+			want:      []string{`email:jdoe@exa*` + lfidClause},
+			emailTerm: true,
+		},
+		{
+			// A complete address also matches the profile email of any linked
+			// identity exactly, in the casings a provider commonly stores.
+			name:  "a complete email address",
+			query: "J.Doe+x@Example.Test",
+			want: []string{
+				`(email:j.doe\+x@example.test*` +
+					` OR identities.profileData.email:"j.doe+x@example.test"` +
+					` OR identities.profileData.email:"J.DOE+X@EXAMPLE.TEST"` +
+					` OR identities.profileData.email:"j.doe+x@Example.test"` +
+					` OR identities.profileData.email:"J.doe+x@example.test"` +
+					` OR identities.profileData.email:"J.doe+x@Example.test"` +
+					` OR identities.profileData.email:"J.Doe+x@example.test"` +
+					` OR identities.profileData.email:"J.Doe+x@Example.test")` + lfidClause,
+			},
+			emailTerm: true,
+		},
+		{
+			name:  "a name and an email address",
+			query: "joan jdoe@exa",
+			want: []string{
+				`(name:joan* OR given_name:joan* OR family_name:joan* OR username:joan*)` +
+					` AND email:jdoe@exa*` + lfidClause,
+			},
+			emailTerm: true,
+		},
 		{
 			// "jo" is too short to be a term, and a one-term query also looks
 			// the exact username up.
@@ -127,11 +163,15 @@ func TestSearchAccounts_Queries(t *testing.T) {
 				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
 			}
 			for _, req := range api.requests {
+				// No search asks for an email field: nothing of an email is read back.
 				if fields := req.URL.Query().Get("fields"); fields != "user_id,username,name,given_name,family_name,identities" {
 					t.Errorf("unexpected fields: %s", fields)
 				}
-				if strings.Contains(req.URL.RawQuery, "email") {
-					t.Errorf("the account search must not name an email: %s", req.URL.RawQuery)
+				if !tt.emailTerm && strings.Contains(req.URL.RawQuery, "email") {
+					t.Errorf("a search by name must not name an email: %s", req.URL.RawQuery)
+				}
+				if strings.Contains(req.URL.Query().Get("q"), "identities.provider") {
+					t.Errorf("a linked email is matched on any identity: %s", req.URL.Query().Get("q"))
 				}
 			}
 		})
@@ -311,10 +351,135 @@ func TestSearchAccounts_Results(t *testing.T) {
 	}
 }
 
+// An email term finds an account by its primary email, by prefix, or, for a
+// complete address, by the profile email of any linked identity. The search is
+// broad on purpose: neither a verified address nor a passwordless identity is
+// required. The fake plays Auth0: it returns an account when the query has a
+// clause that matches an address the account stores, as stored.
+func TestSearchAccounts_EmailTerms(t *testing.T) {
+	type stored struct {
+		account string
+		// root is the primary email; linked are the profile emails of its
+		// other identities, in the casing the provider stored.
+		root   string
+		linked []string
+	}
+	withLFID := func(username, extra string) string {
+		return `{"user_id":"auth0|` + username + `","name":"Jo Doe","identities":[` +
+			`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"` + username + `"}` + extra + `]}`
+	}
+	auth0 := func(accounts ...stored) *fakeManagementAPI {
+		return &fakeManagementAPI{respond: func(q string) (int, string) {
+			var found []string
+			for _, account := range accounts {
+				matched := false
+				// The root email is matched by prefix, without regard to case.
+				for _, clause := range strings.FieldsFunc(q, func(r rune) bool { return r == ' ' || r == '(' || r == ')' }) {
+					if prefix, ok := strings.CutPrefix(clause, "email:"); ok && account.root != "" &&
+						strings.HasPrefix(strings.ToLower(account.root), strings.TrimSuffix(prefix, "*")) {
+						matched = true
+					}
+				}
+				// A linked email is matched exactly, with regard to case.
+				for _, email := range account.linked {
+					matched = matched || strings.Contains(q, `identities.profileData.email:"`+email+`"`)
+				}
+				if matched {
+					found = append(found, account.account)
+				}
+			}
+			return http.StatusOK, "[" + strings.Join(found, ",") + "]"
+		}}
+	}
+
+	passwordless := `,{"connection":"email","provider":"email","user_id":"x","profileData":{"email":"alt@example.test","email_verified":true}}`
+	unverified := `,{"connection":"email","provider":"email","user_id":"x","profileData":{"email":"alt@example.test","email_verified":false}}`
+	social := `,{"connection":"github","provider":"github","user_id":4242,"profileData":{"email":"alt@example.test"}}`
+	mixedCase := `,{"connection":"email","provider":"email","user_id":"x","profileData":{"email":"Alt@Example.test","email_verified":true}}`
+
+	tests := []struct {
+		name  string
+		api   *fakeManagementAPI
+		query string
+		want  string
+	}{
+		{
+			name:  "a partial address matches a primary email",
+			api:   auth0(stored{account: withLFID("jdoe", ""), root: "JDoe@Example.Test"}),
+			query: "jdoe@exa",
+			want:  "jdoe",
+		},
+		{
+			name:  "a partial address never matches a linked email",
+			api:   auth0(stored{account: withLFID("jdoe", passwordless), root: "primary@example.test", linked: []string{"alt@example.test"}}),
+			query: "alt@example",
+		},
+		{
+			name:  "a complete address matches a linked passwordless identity",
+			api:   auth0(stored{account: withLFID("jdoe", passwordless), root: "primary@example.test", linked: []string{"alt@example.test"}}),
+			query: "alt@example.test",
+			want:  "jdoe",
+		},
+		{
+			name:  "a complete address matches a social login's profile email",
+			api:   auth0(stored{account: withLFID("jdoe", social), root: "primary@example.test", linked: []string{"alt@example.test"}}),
+			query: "alt@example.test",
+			want:  "jdoe",
+		},
+		{
+			name:  "an unverified address matches",
+			api:   auth0(stored{account: withLFID("jdoe", unverified), root: "primary@example.test", linked: []string{"alt@example.test"}}),
+			query: "alt@example.test",
+			want:  "jdoe",
+		},
+		{
+			name:  "a linked address stored in mixed case is found",
+			api:   auth0(stored{account: withLFID("jdoe", mixedCase), root: "primary@example.test", linked: []string{"Alt@Example.test"}}),
+			query: "alt@example.test",
+			want:  "jdoe",
+		},
+		{
+			name: "an account with no LFID is left out",
+			api: auth0(stored{
+				account: `{"user_id":"github|9","name":"Jo Doe","identities":[{"connection":"github","provider":"github","user_id":"9"}]}`,
+				root:    "jdoe@example.test",
+			}),
+			query: "jdoe@example.test",
+		},
+		{
+			name: "only the accounts that hold the address are found",
+			api: auth0(
+				stored{account: withLFID("jdoe", ""), root: "jdoe@example.test"},
+				stored{account: withLFID("other", ""), root: "other@example.test"},
+			),
+			query: "jdoe@example.test",
+			want:  "jdoe",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts, _ := newTestAccountSearch(tt.api, &recordingAuthorizer{})
+
+			got, err := accounts.SearchAccounts(context.Background(), tt.query, 10)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if usernames(got) != tt.want {
+				t.Fatalf("got %q, want %q", usernames(got), tt.want)
+			}
+			// One request: an email term has no exact username lookup.
+			if tt.api.count() != 1 {
+				t.Fatalf("Auth0 was called %d times, want 1", tt.api.count())
+			}
+		})
+	}
+}
+
 // A refused query never reaches Auth0, and ValidateAccountQuery refuses the
 // same queries as the search.
 func TestSearchAccounts_RefusedQueries(t *testing.T) {
-	for _, query := range []string{"jdoe@example.test", "jdoe@exa", "jo", "", "aaa bbb ccc ddd eee", "jo_d+oe"} {
+	for _, query := range []string{"jo", "", "aaa bbb ccc ddd eee", "jo_d+oe", "@", "a@"} {
 		t.Run(query, func(t *testing.T) {
 			api := &fakeManagementAPI{body: `[]`}
 			accounts, _ := newTestAccountSearch(api, &recordingAuthorizer{})
@@ -410,7 +575,8 @@ func TestSearchAccounts_SubjectReplies(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 
-	joan := `{"user_id":"auth0|1","username":"jmarker","name":"Joan Marker","identities":[{"connection":"Username-Password-Authentication","user_id":"jmarker"}]}`
+	joan := `{"user_id":"auth0|1","username":"jmarker","name":"Joan Marker","email":"jmarker@example.test","email_verified":true,` +
+		`"identities":[{"connection":"Username-Password-Authentication","user_id":"jmarker"}]}`
 	tests := []struct {
 		name      string
 		payload   string
@@ -421,7 +587,8 @@ func TestSearchAccounts_SubjectReplies(t *testing.T) {
 		{name: "a full name", payload: `{"query":"Joan Marker"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 1},
 		{name: "one given name", payload: `{"query":"joan"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 2},
 		{name: "a username prefix", payload: `{"query":"jmar"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 2},
-		{name: "a query with an at sign", payload: `{"query":"jmarker@example.test"}`, api: &fakeManagementAPI{}, wantReply: `{"success":false,"error":"invalid request"}`},
+		{name: "an email address", payload: `{"query":"JMarker@Example.Test"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 1},
+		{name: "part of an email address", payload: `{"query":"jmarker@exa"}`, api: &fakeManagementAPI{body: "[" + joan + "]"}, wantReply: `{"success":true,"users":[{"username":"jmarker","name":"Joan Marker"}]}`, wantCalls: 1},
 		{name: "a two-letter query", payload: `{"query":"jm"}`, api: &fakeManagementAPI{}, wantReply: `{"success":false,"error":"invalid request"}`},
 		{name: "no match", payload: `{"query":"marker"}`, api: &fakeManagementAPI{body: `[]`}, wantReply: `{"success":true,"users":[]}`, wantCalls: 2},
 		{name: "Auth0 fails", payload: `{"query":"joan marker"}`, api: &fakeManagementAPI{status: http.StatusBadRequest, body: `{"message":"invalid query for marker"}`}, wantReply: `{"success":false,"error":"user account search is unavailable"}`, wantCalls: 1},

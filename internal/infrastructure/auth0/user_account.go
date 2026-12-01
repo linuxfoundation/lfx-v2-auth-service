@@ -128,11 +128,11 @@ func (r *userAccountReader) withToken(ctx context.Context, user *model.User) err
 	return nil
 }
 
-// quoteIdentityID renders id as a quoted exact value of an Auth0 search query.
-// Inside the quotes only the backslash and the quote need escaping, so an ID
-// with signs, spaces or words that are query operators stays a literal value.
-func quoteIdentityID(id string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(id) + `"`
+// quoteLuceneValue renders value as a quoted exact value of an Auth0 search
+// query. Inside the quotes only the backslash and the quote need escaping, so
+// a value with signs, spaces or words that are query operators stays literal.
+func quoteLuceneValue(value string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }
 
 // SearchUser finds the account that holds user.Username as its LFID, with one
@@ -150,7 +150,7 @@ func (r *userAccountReader) SearchUser(ctx context.Context, user *model.User, cr
 
 	endpoint := fmt.Sprintf("https://%s/api/v2/users?q=%s&search_engine=v3",
 		r.reader.config.Domain,
-		url.QueryEscape("identities.user_id:"+quoteIdentityID(user.Username)),
+		url.QueryEscape("identities.user_id:"+quoteLuceneValue(user.Username)),
 	)
 
 	var users []Auth0User

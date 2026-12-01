@@ -382,8 +382,8 @@ func userAccountLogins(user *model.User) []api.UserAccountLogin {
 }
 
 // SearchUserAccounts handles lfx.auth-service.user_account.search: it finds LF
-// accounts by name or by the start of an LF username, for a trusted internal
-// service, and returns usernames and names only.
+// accounts by name, by the start of an LF username or by email address, for a
+// trusted internal service, and returns usernames and names only.
 //
 // No token is read or verified: the calling service authorizes the person.
 // The query is never logged. A failure replies one of two fixed strings.
@@ -415,10 +415,8 @@ func (m *messageHandlerOrchestrator) SearchUserAccounts(ctx context.Context, msg
 		return invalid()
 	}
 
-	// This subject does not search email addresses: an exact one goes through
-	// email_to_sub.
 	query := strings.TrimSpace(request.Query)
-	if query == "" || utf8.RuneCountInString(query) > userAccountSearchMaxQueryLength || strings.Contains(query, "@") {
+	if query == "" || utf8.RuneCountInString(query) > userAccountSearchMaxQueryLength {
 		return invalid()
 	}
 

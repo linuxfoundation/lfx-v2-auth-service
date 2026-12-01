@@ -88,7 +88,8 @@ type UserAccountLogin struct {
 // UserAccountSearchRequest is the request of
 // lfx.auth-service.user_account.search.
 type UserAccountSearchRequest struct {
-	// Query is a name, part of a name, or the start of an LF username.
+	// Query is a name, part of a name, the start of an LF username, or an
+	// email address.
 	Query string `json:"query"`
 	// Limit is the largest number of matches to return. Zero asks for the
 	// service's default.

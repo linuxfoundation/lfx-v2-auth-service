@@ -1,7 +1,7 @@
 # User Account Lookup
 
 Two subjects let a trusted internal service look up Linux Foundation accounts: one reads an account by its user ID or
-LFID username, the other finds accounts by name.
+LFID username, the other finds accounts by name or by email address.
 
 **Access:** these subjects verify no token. Every client of the NATS bus can call them, and the bus carries no caller
 identity, so the service answers whoever asks. They are for **trusted internal services only**: the calling service
@@ -121,10 +121,12 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 
 ## Account Search
 
-Finds accounts by name, part of a name, or the start of an LFID username, and returns their usernames and names.
+Finds accounts by name, part of a name, the start of an LFID username, or an email address, and returns their
+usernames and names. It is a search for back-office use, not a proof that an address belongs to an account:
+[`email_to_sub`](email_lookups.md) is the lookup that requires a verified address.
 
 This is not [`lfx.auth-service.user.search`](user_search.md), which serves impersonators, verifies their token and
-also searches and returns emails. That subject is unchanged.
+returns emails. That subject is unchanged.
 
 **Subject:** `lfx.auth-service.user_account.search`
 **Pattern:** Request/Reply
@@ -140,11 +142,8 @@ also searches and returns emails. That subject is unchanged.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `query` | string | Free text: a name, part of a name, or the start of a username. After trimming: 1 to 200 characters, and no `@` |
+| `query` | string | Free text: a name, part of a name, the start of a username, or an email address. After trimming: 1 to 200 characters |
 | `limit` | integer | Optional. Maximum results; defaults to 10, capped at 20 |
-
-A query that holds `@` is refused: this subject does not search email addresses. An exact address is looked up with
-[`email_to_sub`](email_lookups.md).
 
 ### Search Reply
 
@@ -167,7 +166,7 @@ address, no total count of matches, and no page or cursor.
 
 | Reply | When |
 | --- | --- |
-| `{"success":false,"error":"invalid request"}` | The body is not JSON or not valid UTF-8, or `query` is empty, too long, holds `@`, or has no term the search accepts (see [Matching](#matching)). The identity provider is not called |
+| `{"success":false,"error":"invalid request"}` | The body is not JSON or not valid UTF-8, or `query` is empty, too long, or has no term the search accepts (see [Matching](#matching)). The identity provider is not called |
 | `{"success":false,"error":"user account search is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), the identity provider failed, throttled or timed out, or the active provider is not Auth0 |
 
 ### Search Example
@@ -178,18 +177,28 @@ nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
 
 ### Matching
 
-- The query is lowercased and split into terms on any character outside letters, digits and `. - '`, which is what a
-  name or an LFID holds. Terms shorter than 3 characters are ignored and at least one longer term is required; at most
-  4 such terms and 10 words are accepted. These are the term rules of [`user.search`](user_search.md) with a narrower
-  set of characters: `+` and `_` separate terms here.
-- Each term is a **prefix** match on the record's `name`, `given_name`, `family_name` or `username`, and all terms
-  must match (AND). How a term matches inside `name`, for example whether it matches the second word of a full name,
-  is the identity provider's behavior and has not been verified.
-- No term is matched against an email address, and the service asks the identity provider for no email field.
-- For a single-term query the service also looks up the exact username, against both the record's `username` and the
-  ID of its database identity, and merges it in. An LFID that is held only in a linked database identity is found by
-  typing it in full. If either request fails, the reply is `user account search is unavailable`, never a shorter
-  list.
+- The query is lowercased and split into words. A word that holds `@` is an **email term** and is kept whole. Any
+  other word is split into **name terms** on any character outside letters, digits and `. - '`, which is what a name
+  or an LFID holds. Terms shorter than 3 characters are ignored and at least one longer term is required; at most 4
+  such terms and 10 words are accepted. These are the term rules of [`user.search`](user_search.md) with a narrower
+  set of characters for names: `+` and `_` separate name terms here.
+- Each name term is a **prefix** match on the record's `name`, `given_name`, `family_name` or `username`, and all
+  terms must match (AND). How a term matches inside `name`, for example whether it matches the second word of a full
+  name, is the identity provider's behavior and has not been verified.
+- An email term is matched against the account's primary email by prefix and, when it is a complete address, against
+  the profile email of any linked identity exactly: a linked passwordless email or a social login such as GitHub or
+  Google. A partial address never matches a linked identity. A name term is never matched against an email address.
+- Email matches are not limited to verified addresses or to passwordless identities: an unverified address and a
+  social login's profile email are valid matches for this search.
+- The identity provider matches the email of a linked identity with regard to case, so a complete address is searched
+  in the casings a provider commonly stores (lowercase, uppercase, capitalized); one stored in another casing is not
+  found. The primary email is matched without regard to case.
+- A prefix on the primary email lets a caller list accounts by part of an address, up to `limit`.
+- The service asks the identity provider for no email field and returns none.
+- For a query of a single name term the service also looks up the exact username, against both the record's `username`
+  and the ID of its database identity, and merges it in. An LFID that is held only in a linked database identity is
+  found by typing it in full. If either request fails, the reply is `user account search is unavailable`, never a
+  shorter list.
 - Only accounts with an LFID (a `Username-Password-Authentication` identity) are returned, and `username` is that
   identity's ID.
 - Results are ordered exact username, username prefix, then the rest, each by username. The identity provider returns
@@ -201,9 +210,9 @@ nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
 
 - The search runs with the service's own credentials and needs no impersonation flow: it is available whenever the
   Auth0 provider is active. With Authelia and the mock it replies `user account search is unavailable`.
-- The service never logs the query. Its log record holds the number of terms and the number of results, and no
-  caller, because it knows none. The requests to the identity provider are kept out of traces, since a span would
-  record the request URL, which holds the terms.
+- The service never logs the query, which can hold names and email addresses. Its log record holds the number of terms
+  and the number of results, and no caller, because it knows none. The requests to the identity provider are kept out
+  of traces, since a span would record the request URL, which holds the terms.
 - The identity provider's search is eventually consistent, and times out after about 2 seconds.
 
 ---
@@ -226,17 +235,18 @@ Management API budget with sign-in and profile flows. Callers are not asked to l
   caller can time out first, and a request whose caller gave up can still run. A caller's request timeout must be
   longer than 10 seconds (the LFX MCP server uses 12).
 
-A request costs at most two Management API calls, since neither subject retries one. The bucket is per process because
-the replicas share no state: with the chart's default of three replicas the two subjects add at most 3 requests a
-second, 15 in a burst, so at most 6 Management API calls a second. The total moves with the replica count. The rate is
-chosen to stay a small part of the rate limits Auth0 publishes for the Management API; it does not rest on a limit
-measured on the tenant in use.
+A request costs at most two Management API calls, since neither subject retries one: a read by username makes a search
+and a read, a search of one name term makes a prefix query and an exact lookup, and every other request makes one. The
+bucket is per process because the replicas share no state: with the chart's default of three replicas the two subjects
+add at most 3 requests a second, 15 in a burst, so at most 6 Management API calls a second. The total moves with the
+replica count. The rate is chosen to stay a small part of the rate limits Auth0 publishes for the Management API; it
+does not rest on a limit measured on the tenant in use.
 
 The numbers are constants in `internal/service/user_account.go`. They are deliberately not a chart value or an
 environment variable: changing them changes what these subjects promise, so it goes through review.
 
-The bound covers these two subjects only. A lookup by email first calls
-[`email_to_sub`](email_lookups.md), which this service does not rate-limit.
+The bound covers these two subjects only: the other subjects of this service, [`email_to_sub`](email_lookups.md) among
+them, are not rate-limited by it.
 
 The LFX MCP server, the first consumer, makes one lookup per tool call and does not retry a failed one.
 
