@@ -81,7 +81,7 @@ identity ID and no connection name.
 
 | Reply | When |
 | --- | --- |
-| `{"success":false,"error":"invalid request"}` | The body is not JSON, neither or both fields are set, or a value breaks its rule. The identity provider is not called |
+| `{"success":false,"error":"invalid request"}` | The body is not JSON or not valid UTF-8, neither or both fields are set, or a value breaks its rule. The identity provider is not called |
 | `{"success":false,"error":"user not found"}` | No account has that username, or the identity provider has no record with that ID |
 | `{"success":false,"error":"user account read is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), or the identity provider failed, throttled or timed out |
 
@@ -162,7 +162,7 @@ address, no total count of matches, and no page or cursor.
 
 | Reply | When |
 | --- | --- |
-| `{"success":false,"error":"invalid request"}` | The body is not JSON, or `query` is empty, too long, holds `@`, or has no term the search accepts (see [Matching](#matching)). The identity provider is not called |
+| `{"success":false,"error":"invalid request"}` | The body is not JSON or not valid UTF-8, or `query` is empty, too long, holds `@`, or has no term the search accepts (see [Matching](#matching)). The identity provider is not called |
 | `{"success":false,"error":"user account search is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), the identity provider failed, throttled or timed out, or the active provider is not Auth0 |
 
 ### Search Example
@@ -214,11 +214,11 @@ Management API budget with sign-in and profile flows. Callers are not asked to l
   if none can arrive within 2 seconds it replies the subject's `unavailable` string at once. An `invalid request`
   takes no token.
 - **Deadline.** A handler replies within 10 seconds of starting a request, the wait for a token included, and the wait
-  for the service's own access token when it has to be renewed. A fetch of that token that outlives the request is not
-  cancelled: it ends by the token manager's own bound, and its token serves the next request. The time a message waits
-  behind another in the service's subscription is outside that bound: a caller can time out first, and a request whose
-  caller gave up can still run. A caller's request timeout must be longer than 10 seconds (the LFX MCP server uses
-  12).
+  for the service's own access token when it has to be renewed. The requests that wait for that token share one fetch
+  of it. A fetch that outlives them is not cancelled: it ends by the token manager's own bound, and its token serves
+  the next request. The time a message waits behind another in the service's subscription is outside that bound: a
+  caller can time out first, and a request whose caller gave up can still run. A caller's request timeout must be
+  longer than 10 seconds (the LFX MCP server uses 12).
 
 A request costs at most two Management API calls, since neither subject retries one. The bucket is per process because
 the replicas share no state: with the chart's default of three replicas the two subjects add at most 3 requests a

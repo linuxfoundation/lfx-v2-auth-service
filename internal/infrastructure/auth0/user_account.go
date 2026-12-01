@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
@@ -31,10 +32,11 @@ type userAccountReader struct {
 // of the account search, over one M2M token manager. Neither needs the
 // impersonation flow: they authorize no caller.
 func NewUserAccountLookup(ctx context.Context, domain string) (port.UserAccountReader, port.UserAccountSearcher, error) {
-	tokens, err := NewM2MTokenManager(ctx, Config{Domain: domain})
+	manager, err := NewM2MTokenManager(ctx, Config{Domain: domain})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create M2M token manager for user account lookup: %w", err)
 	}
+	tokens := &requestBoundTokens{source: manager}
 
 	return newUserAccountReader(domain, tokens, nil),
 		&userAccountSearch{search: &userSearch{
@@ -62,32 +64,62 @@ func newUserAccountReader(domain string, tokens managementTokenSource, base http
 	}
 }
 
-// tokenWithin returns the M2M token, giving up when ctx ends. The token source
-// accepts no context, so a fetch that outlives ctx is not cancelled: it ends by
-// tokenFetchTimeout, and its token is cached for the next request.
-func tokenWithin(ctx context.Context, tokens managementTokenSource) (string, error) {
-	type result struct {
-		token string
-		err   error
+// requestBoundTokens hands out the M2M token of the account lookup. The token
+// source accepts no context and a fetch can last tokenFetchTimeout, so a
+// request waits for the token only as long as its own context lasts.
+//
+// The requests that wait share one fetch. A fetch that outlives its requests
+// is not cancelled: it ends by the token manager's own bound and its token is
+// cached for the next request. A request that gave up leaves nothing behind:
+// no fetch is ever queued for it.
+type requestBoundTokens struct {
+	source managementTokenSource
+
+	mu      sync.Mutex
+	pending *tokenFetch
+}
+
+// tokenFetch is one fetch in progress. token and err are set before done is
+// closed.
+type tokenFetch struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// GetToken returns the M2M token, or the context's error when ctx ends first.
+func (t *requestBoundTokens) GetToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	done := make(chan result, 1)
-	go func() {
-		token, err := tokens.GetToken(ctx)
-		done <- result{token, err}
-	}()
+
+	t.mu.Lock()
+	fetch := t.pending
+	if fetch == nil {
+		fetch = &tokenFetch{done: make(chan struct{})}
+		t.pending = fetch
+		go func() {
+			fetch.token, fetch.err = t.source.GetToken(context.WithoutCancel(ctx))
+			t.mu.Lock()
+			t.pending = nil
+			t.mu.Unlock()
+			close(fetch.done)
+		}()
+	}
+	t.mu.Unlock()
 
 	select {
-	case r := <-done:
-		return r.token, r.err
+	case <-fetch.done:
+		return fetch.token, fetch.err
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
 }
 
 // withToken sets the M2M token on user, so that the shared reader does not
-// fetch one itself, outside the request's deadline.
+// fetch one itself, which no deadline would bound.
 func (r *userAccountReader) withToken(ctx context.Context, user *model.User) error {
-	token, err := tokenWithin(ctx, r.tokens)
+	token, err := r.tokens.GetToken(ctx)
 	if err != nil {
 		return errors.NewUnexpected("failed to get M2M token", err)
 	}

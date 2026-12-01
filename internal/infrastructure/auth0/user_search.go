@@ -223,7 +223,7 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 	}
 	limit = clampUserSearchLimit(limit)
 
-	m2mToken, err := tokenWithin(ctx, s.search.tokens)
+	m2mToken, err := s.search.tokens.GetToken(ctx)
 	if err != nil {
 		// The wrapped error can carry the token endpoint's response body, so it
 		// is logged here and never returned to the caller.

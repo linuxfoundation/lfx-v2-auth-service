@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,17 +158,23 @@ func TestUserAccountReader_NeverRetries(t *testing.T) {
 	}
 }
 
-// stalledTokenSource is a token endpoint that never answers until released.
-type stalledTokenSource struct{ release chan struct{} }
+// stalledTokenSource is a token endpoint that does not answer until released,
+// and then fails. It counts the fetches it was asked for.
+type stalledTokenSource struct {
+	release chan struct{}
+	fetches *atomic.Int32
+}
 
 func (s stalledTokenSource) Token() (*oauth2.Token, error) {
+	s.fetches.Add(1)
 	<-s.release
 	return nil, stderrors.New("released")
 }
 
 // A token fetch takes no context and can last 30 seconds. The account lookup
 // waits for it only as long as its request lasts, with a cold token cache and
-// with an expired one, and sends nothing to the Management API.
+// with an expired one, and sends nothing to the Management API. The requests
+// that give up share the one fetch and queue none of their own.
 func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
 	caches := map[string]*oauth2.Token{
 		"cold cache":    nil,
@@ -176,9 +183,8 @@ func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
 
 	for name, cached := range caches {
 		t.Run(name, func(t *testing.T) {
-			stalled := stalledTokenSource{release: make(chan struct{})}
-			t.Cleanup(func() { close(stalled.release) })
-			tokens := &TokenManager{tokenSource: oauth2.ReuseTokenSource(cached, stalled)}
+			stalled := stalledTokenSource{release: make(chan struct{}), fetches: &atomic.Int32{}}
+			tokens := &requestBoundTokens{source: &TokenManager{tokenSource: oauth2.ReuseTokenSource(cached, stalled)}}
 
 			api := &fakeManagementAPI{body: `[]`}
 			handler := service.NewMessageHandlerOrchestrator(
@@ -189,23 +195,49 @@ func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
 					httpClient: newUserSearchHTTPClient(api),
 				}}),
 			)
+			read := func() string {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				reply, err := handler.GetUserAccount(ctx, accountMessage{data: `{"username":"jdoe"}`})
+				require.NoError(t, err)
+				return string(reply)
+			}
+			search := func() string {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				reply, err := handler.SearchUserAccounts(ctx, searchMessage{data: `{"query":"jdoe"}`})
+				require.NoError(t, err)
+				return string(reply)
+			}
 
 			start := time.Now()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
-			read, err := handler.GetUserAccount(ctx, accountMessage{data: `{"username":"jdoe"}`})
-			require.NoError(t, err)
-			assert.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, string(read))
-
-			ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
-			search, err := handler.SearchUserAccounts(ctx, searchMessage{data: `{"query":"jdoe"}`})
-			require.NoError(t, err)
-			assert.Equal(t, `{"success":false,"error":"user account search is unavailable"}`, string(search))
-
+			for range 2 {
+				assert.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, read())
+				assert.Equal(t, `{"success":false,"error":"user account search is unavailable"}`, search())
+			}
 			assert.Less(t, time.Since(start), 5*time.Second)
 			assert.Zero(t, api.count())
+			assert.Equal(t, int32(1), stalled.fetches.Load(), "the requests must share one fetch")
+
+			// The fetch fails. No request that gave up starts another.
+			close(stalled.release)
+			require.Eventually(t, func() bool {
+				tokens.mu.Lock()
+				defer tokens.mu.Unlock()
+				return tokens.pending == nil
+			}, 5*time.Second, time.Millisecond)
+			assert.Equal(t, int32(1), stalled.fetches.Load())
+
+			// A request that has already ended starts none either.
+			ended, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := tokens.GetToken(ended)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, int32(1), stalled.fetches.Load())
+
+			// The next request fetches again, for itself.
+			assert.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, read())
+			assert.Equal(t, int32(2), stalled.fetches.Load())
 		})
 	}
 }

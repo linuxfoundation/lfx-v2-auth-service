@@ -125,6 +125,13 @@ func userAccountFailureLevel(err error) slog.Level {
 	return log.LevelForError(err)
 }
 
+// decodeUserAccountRequest decodes the body of an account lookup request. A
+// body that is not valid UTF-8 is not JSON, and is refused here: the decoder
+// would replace the invalid bytes and let the repaired value through.
+func decodeUserAccountRequest(data []byte, request any) bool {
+	return utf8.Valid(data) && json.Unmarshal(data, request) == nil
+}
+
 // userAccountLookup is a valid account read request: the one field that was
 // set, and which one it was.
 type userAccountLookup struct {
@@ -137,7 +144,7 @@ type userAccountLookup struct {
 // user ID is read as what it is, whatever its shape.
 func parseUserAccountReadRequest(data []byte) (userAccountLookup, bool) {
 	var request api.UserAccountReadRequest
-	if err := json.Unmarshal(data, &request); err != nil {
+	if !decodeUserAccountRequest(data, &request) {
 		return userAccountLookup{}, false
 	}
 
@@ -157,7 +164,7 @@ func parseUserAccountReadRequest(data []byte) (userAccountLookup, bool) {
 // ".." are refused because the ID becomes a URL path segment, where they name
 // another resource.
 func isUserAccountUserID(s string) bool {
-	if s == "" || len(s) > userAccountUserIDMaxBytes || !utf8.ValidString(s) || s == "." || s == ".." {
+	if s == "" || len(s) > userAccountUserIDMaxBytes || s == "." || s == ".." {
 		return false
 	}
 	return !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
@@ -384,7 +391,7 @@ func (m *messageHandlerOrchestrator) SearchUserAccounts(ctx context.Context, msg
 	}
 
 	var request api.UserAccountSearchRequest
-	if err := json.Unmarshal(msg.Data(), &request); err != nil {
+	if !decodeUserAccountRequest(msg.Data(), &request) {
 		return invalid()
 	}
 

@@ -310,6 +310,8 @@ func TestGetUserAccount_InvalidRequest(t *testing.T) {
 		`{"user_id":"auth0|j\u0000doe"}`,
 		`{"user_id":"."}`,
 		`{"user_id":".."}`,
+		// A byte that is not UTF-8: the decoder would repair it into a valid ID.
+		"{\"user_id\":\"auth0|j\xffdoe\"}",
 	}
 
 	for _, body := range bodies {
@@ -322,6 +324,7 @@ func TestGetUserAccount_InvalidRequest(t *testing.T) {
 			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
 
 			require.Equal(t, replyInvalidRequest, readUserAccount(t, handler, body))
+			require.True(t, handler.userAccountLimiter.full.IsZero(), "an invalid request must take no token")
 		})
 	}
 }
@@ -677,6 +680,7 @@ func TestSearchUserAccounts(t *testing.T) {
 		{name: "an email address is refused", searcher: &mockAccountSearcher{}, payload: `{"query":"jdoe@example.test"}`, wantReply: replyInvalidRequest},
 		{name: "a query the searcher refuses", searcher: &mockAccountSearcher{validateErr: tooFewCharacters}, payload: `{"query":"jo"}`, wantReply: replyInvalidRequest},
 		{name: "invalid JSON", searcher: &mockAccountSearcher{}, payload: `{`, wantReply: replyInvalidRequest},
+		{name: "invalid UTF-8", searcher: &mockAccountSearcher{}, payload: "{\"query\":\"jo\xffdoe\"}", wantReply: replyInvalidRequest},
 		{name: "missing query", searcher: &mockAccountSearcher{}, payload: `{}`, wantReply: replyInvalidRequest},
 		{name: "blank query", searcher: &mockAccountSearcher{}, payload: `{"query":"  "}`, wantReply: replyInvalidRequest},
 		{name: "query too long", searcher: &mockAccountSearcher{}, payload: `{"query":"` + strings.Repeat("a", 201) + `"}`, wantReply: replyInvalidRequest},
