@@ -1,0 +1,242 @@
+# User Account Lookup
+
+Two subjects let a trusted internal service look up Linux Foundation accounts: one reads an account by its user ID or
+LFID username, the other finds accounts by name.
+
+**Access:** these subjects verify no token. Every client of the NATS bus can call them, and the bus carries no caller
+identity, so the service answers whoever asks. They are for **trusted internal services only**: the calling service
+authorizes the person on whose behalf it asks, and is the one that can record who looked up whom.
+
+Both subjects reply with fixed error strings. No text from the identity provider and no value from the request is ever
+part of a reply, so a caller can compare the `error` field with the strings listed here. Go callers can import the
+subject names from `pkg/constants` and the request types, reply types and error strings from `pkg/api`.
+
+---
+
+## Account Read
+
+Returns one account's LFID username, display name, emails, linked logins and administrator block.
+
+**Subject:** `lfx.auth-service.user_account.read`
+**Pattern:** Request/Reply
+
+### Read Request
+
+Exactly one of the two fields:
+
+```json
+{ "user_id": "auth0|jdoe" }
+```
+
+```json
+{ "username": "jdoe" }
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_id` | string | The account's ID at the identity provider. After trimming: 1 to 255 bytes, no white space, no control character, and not `.` or `..` |
+| `username` | string | The LFID username, matched exactly and case-sensitively. After trimming: 1 to 128 characters, each a letter, a digit or one of `. _ - + ' @` |
+
+Any other field is ignored. The fields are typed: a value is never read as a token, so a username or a user ID with
+two dots in it (`first.middle.last`) is read as what it is.
+
+### Read Reply
+
+**Success Reply:**
+
+```json
+{
+  "success": true,
+  "data": {
+    "username": "jdoe",
+    "name": "Jo Doe",
+    "blocked": false,
+    "emails": [
+      { "email": "jdoe@example.test", "primary": true, "verified": true },
+      { "email": "j.doe@example.test", "primary": false, "verified": false }
+    ],
+    "logins": [
+      { "provider": "github", "handle": "jdoe-gh" },
+      { "provider": "google-oauth2" }
+    ]
+  }
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `username` | The LFID username: the ID of the identity on the `Username-Password-Authentication` connection. When the record has no such identity, the record's own username, unless the record's primary login is one of its other identities (the record's username is then that login's, not an LFID). Omitted when empty |
+| `name` | The display name from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `name`. A login's own display name is never returned. Omitted when empty |
+| `blocked` | `true` when an administrator has blocked the account at the identity provider. It says nothing about a lock after failed sign-ins. Omitted with Authelia and the mock, which have no such state |
+| `emails` | The addresses [`user_emails.read`](user_emails.md) returns: first the primary email, with `primary: true`, then each identity on the `email` connection. Never `null` |
+| `emails[].verified` | Whether the account holds the address as verified. An address that is both the primary email and a linked email is listed once, as the primary, and is verified when either says so. Authelia and the mock keep no verified flag for the primary email |
+| `logins` | One entry for each linked login that is neither a linked email nor the LFID login, in the identity provider's order. Never `null` |
+| `logins[].provider` | The login provider, such as `github` or `google-oauth2`. For a login on a generic OAuth2 connection, the connection's name, such as `gitlab` |
+| `logins[].handle` | The login name at the provider, returned for `github` only: the value recorded when the login was linked or last used. A handle for another provider would be an additive change |
+
+A social login's own profile email is not an email of the account and is not listed. The reply holds no user ID, no
+identity ID and no connection name.
+
+**Error Replies** (the complete list):
+
+| Reply | When |
+| --- | --- |
+| `{"success":false,"error":"invalid request"}` | The body is not JSON, neither or both fields are set, or a value breaks its rule. The identity provider is not called |
+| `{"success":false,"error":"user not found"}` | No account has that username, or the identity provider has no record with that ID |
+| `{"success":false,"error":"user account read is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), or the identity provider failed, throttled or timed out |
+
+`user not found` is decided before any other failure, so a failure of the identity provider is never reported as a
+missing account.
+
+### Read Example
+
+```bash
+nats request lfx.auth-service.user_account.read '{"username":"jdoe"}'
+nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
+```
+
+### Read Notes
+
+- The reply is the account's current record. A username is first resolved by search, which only finds the account;
+  the record is then read by ID, so a block set a moment ago shows.
+- The identity provider's search is eventually consistent: an account created or linked moments ago can be
+  `user not found` by `username`. By `user_id` it cannot.
+- A username that holds a character outside the allowed set is `invalid request`; such an account can be read by
+  `user_id`.
+- The username search is the one the other reads use. For a username made only of digits that equals the ID of
+  another account's social login, it can reply `user not found`.
+- The service logs one record per request: which field was used, the outcome, and the number of identities on the
+  record. The reply, emails and handles are not logged; a username or a user ID appears only redacted, at debug
+  level.
+- Requests to the identity provider are the same two the other reads make (a search by username and a read by ID),
+  with the service's own credentials.
+
+---
+
+## Account Search
+
+Finds accounts by name, part of a name, or the start of an LFID username, and returns their usernames and names.
+
+This is not [`lfx.auth-service.user.search`](user_search.md), which serves impersonators, verifies their token and
+also searches and returns emails. That subject is unchanged.
+
+**Subject:** `lfx.auth-service.user_account.search`
+**Pattern:** Request/Reply
+
+### Search Request
+
+```json
+{
+  "query": "jo doe",
+  "limit": 10
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `query` | string | Free text: a name, part of a name, or the start of a username. After trimming: 1 to 200 characters, and no `@` |
+| `limit` | integer | Optional. Maximum results; defaults to 10, capped at 20 |
+
+A query that holds `@` is refused: this subject does not search email addresses. An exact address is looked up with
+[`email_to_sub`](email_lookups.md).
+
+### Search Reply
+
+**Success Reply:**
+
+```json
+{
+  "success": true,
+  "users": [
+    { "username": "jdoe", "name": "Jo Doe" }
+  ]
+}
+```
+
+`users` is an empty array when nothing matches, never `null`. `name` is omitted when the account has none, and when
+it holds `@`: an account with no name can carry its email address there. The reply holds no user ID and no email
+address, no total count of matches, and no page or cursor.
+
+**Error Replies** (the complete list):
+
+| Reply | When |
+| --- | --- |
+| `{"success":false,"error":"invalid request"}` | The body is not JSON, or `query` is empty, too long, holds `@`, or has no term the search accepts (see [Matching](#matching)). The identity provider is not called |
+| `{"success":false,"error":"user account search is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), the identity provider failed, throttled or timed out, or the active provider is not Auth0 |
+
+### Search Example
+
+```bash
+nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
+```
+
+### Matching
+
+- The term rules are those of [`user.search`](user_search.md): the query is lowercased and split into terms on any
+  character outside letters, digits and `. _ - + '`. Terms shorter than 3 characters are ignored and at least one
+  longer term is required; at most 4 such terms and 10 words are accepted.
+- Each term is a **prefix** match on the record's `name`, `given_name`, `family_name` or `username`, and all terms
+  must match (AND). How a term matches inside `name`, for example whether it matches the second word of a full name,
+  is the identity provider's behavior and has not been verified.
+- No term is matched against an email address, and the service asks the identity provider for no email field.
+- For a single-term query the service also looks up the exact username, against both the record's `username` and the
+  ID of its database identity, and merges it in. An LFID that is held only in a linked database identity is found by
+  typing it in full. If this lookup fails, the prefix results are returned.
+- Only accounts with an LFID (a `Username-Password-Authentication` identity) are returned, and `username` is that
+  identity's ID.
+- Results are ordered exact username, username prefix, then the rest, each by username. The identity provider returns
+  an unranked page, so when more accounts match than `limit` the reply holds some of them, not the best ones.
+- `name` here is the name on the account's sign-in record (the record's `name`, else its given and family name), as
+  `user.search` returns it. The `name` of the account read is the profile's. Nothing verifies that the two agree.
+
+### Search Notes
+
+- The search runs with the service's own credentials and needs no impersonation flow: it is available whenever the
+  Auth0 provider is active. With Authelia and the mock it replies `user account search is unavailable`.
+- The service never logs the query. Its log record holds the number of terms and the number of results, and no
+  caller, because it knows none. The requests to the identity provider are kept out of traces, since a span would
+  record the request URL, which holds the terms.
+- The identity provider's search is eventually consistent, and times out after about 2 seconds.
+
+---
+
+## Bounds
+
+Nothing but this service limits how often these two subjects reach the identity provider, and searches share its
+Management API budget with sign-in and profile flows. Callers are not asked to limit volume.
+
+- **One request at a time.** Like every subject of this service, each of the two is handled one message at a time per
+  process.
+- **Rate.** The two subjects share one token bucket per process: 1 request a second sustained, with a burst of 5. A
+  request takes a token before any call to the identity provider. With none there it waits for one, up to 2 seconds;
+  if none can arrive within 2 seconds it replies the subject's `unavailable` string at once. An `invalid request`
+  takes no token.
+- **Deadline.** A handler replies within 10 seconds of starting a request, the wait for a token included. The time a
+  message waits behind another in the service's subscription is outside that bound: a caller can time out first, and a
+  request whose caller gave up can still run. A caller's request timeout must be longer than 10 seconds (the LFX MCP
+  server uses 12).
+
+A request costs at most two Management API calls. The bucket is per process because the replicas share no
+state: with the chart's default of three replicas the two subjects add at most 3 requests a second, 15 in a burst,
+so at most 6 Management API calls a second. The total moves with the replica count. The rate is chosen to
+stay a small part of the rate limits Auth0 publishes for the Management API; it does not rest on a limit measured on
+the tenant in use.
+
+The numbers are constants in `internal/service/user_account.go`. They are deliberately not a chart value or an
+environment variable: changing them changes what these subjects promise, so it goes through review.
+
+The bound covers these two subjects only. A lookup by email first calls
+[`email_to_sub`](email_lookups.md), which this service does not rate-limit.
+
+The LFX MCP server, the first consumer, caps the identifiers of one call, sends them one at a time, does not retry
+and stops at the first `unavailable` reply.
+
+---
+
+## Related Subjects
+
+- **User Metadata**: [`user_metadata.md`](user_metadata.md)
+- **User Emails**: [`user_emails.md`](user_emails.md)
+- **Email Lookup**: [`email_lookups.md`](email_lookups.md)
+- **Identity Linking**: [`identity_linking.md`](identity_linking.md)
+- **User Search**: [`user_search.md`](user_search.md)
