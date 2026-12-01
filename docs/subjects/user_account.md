@@ -190,9 +190,11 @@ nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
   Google. A partial address never matches a linked identity. A name term is never matched against an email address.
 - Email matches are not limited to verified addresses or to passwordless identities: an unverified address and a
   social login's profile email are valid matches for this search.
-- The identity provider matches the email of a linked identity with regard to case, so a complete address is searched
-  in the casings a provider commonly stores (lowercase, uppercase, capitalized); one stored in another casing is not
-  found. The primary email is matched without regard to case.
+- The match on the email of a linked identity is case-sensitive, so a complete address is searched in the casings a
+  provider commonly stores (lowercase, uppercase, capitalized) together; one stored in another casing is not found.
+  The match on the primary email is case-insensitive.
+- A hit on a complete address confirms that an LFID account holds that address. That is acceptable for the trusted
+  callers this subject is for.
 - A prefix on the primary email lets a caller list accounts by part of an address, up to `limit`.
 - The service asks the identity provider for no email field and returns none.
 - For a query of a single name term the service also looks up the exact username, against both the record's `username`

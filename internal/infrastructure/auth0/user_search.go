@@ -495,6 +495,11 @@ func searchTerms(input string, split func(lowered string) []string) ([]string, e
 const luceneSpecialChars = `+-&|!(){}[]^"~*?:\/`
 
 // escapeLucene backslash-escapes every Lucene operator character in term.
+//
+// It is for a bare, unquoted term: use it when the value goes straight into
+// the query, including before a trailing "*", which is appended outside the
+// escaper. Do not use it for a value inside quotes: quoteLuceneValue is for
+// that, since inside quotes only the backslash and the quote are special.
 func escapeLucene(term string) string {
 	var b strings.Builder
 	for _, r := range term {
@@ -564,10 +569,11 @@ func buildExactUserSearchQuery(terms []string) (string, bool) {
 // An LFID can live in a linked database identity while the root username
 // belongs to another primary account, so both fields are searched. The
 // identity id is quoted: it is matched as an exact value, so a numeric-looking
-// LFID is not read as a number.
+// LFID is not read as a number. Each half gets the escaping of its context:
+// escapeLucene for the bare username, quoteLuceneValue for the quoted ID.
 func buildExactUsernameQuery(term string) string {
-	return fmt.Sprintf(`(username:%[1]s OR identities.user_id:"%[1]s") AND identities.connection:%[2]q`,
-		escapeLucene(term), constants.Auth0UsernamePasswordConnection)
+	return fmt.Sprintf(`(username:%s OR identities.user_id:%s) AND identities.connection:%q`,
+		escapeLucene(term), quoteLuceneValue(term), constants.Auth0UsernamePasswordConnection)
 }
 
 // toUserSearchResults maps Auth0 users to search results, keeping only accounts

@@ -645,3 +645,101 @@ func TestSearchAccounts_SubjectReplies(t *testing.T) {
 		t.Errorf("expected no span for the search requests, got %d", n)
 	}
 }
+
+// TestQuoteLuceneValue pins the quoted form of an exact value: only the
+// backslash and the quote are escaped, and every other character stays as it
+// is, query operators and spaces included.
+func TestQuoteLuceneValue(t *testing.T) {
+	for value, want := range map[string]string{
+		`jdoe`:   `"jdoe"`,
+		`jo\doe`: `"jo\\doe"`,
+		`jo"doe`: `"jo\"doe"`,
+		`a+b`:    `"a+b"`,
+		`a*b`:    `"a*b"`,
+		`jo doe`: `"jo doe"`,
+	} {
+		if got := quoteLuceneValue(value); got != want {
+			t.Errorf("quoteLuceneValue(%q) = %s, want %s", value, got, want)
+		}
+	}
+}
+
+// TestBuildExactUsernameQuery pins that each half of the exact LFID lookup
+// gets the escaping of its context: the bare username is operator-escaped,
+// the quoted identity ID is quote-escaped.
+func TestBuildExactUsernameQuery(t *testing.T) {
+	for term, want := range map[string]string{
+		"jdoe":  `(username:jdoe OR identities.user_id:"jdoe")` + lfidClause,
+		"a-b":   `(username:a\-b OR identities.user_id:"a-b")` + lfidClause,
+		"a+b.c": `(username:a\+b.c OR identities.user_id:"a+b.c")` + lfidClause,
+	} {
+		if got := buildExactUsernameQuery(term); got != want {
+			t.Errorf("buildExactUsernameQuery(%q) =\n%s\nwant\n%s", term, got, want)
+		}
+	}
+}
+
+// TestIsCompleteEmailAddress pins the sanity gate that decides whether an
+// email term may match a linked identity exactly.
+func TestIsCompleteEmailAddress(t *testing.T) {
+	for term, want := range map[string]bool{
+		"jdoe@example.test":          true,
+		"a+b@x.com":                  true,
+		"jdoe@exa":                   false, // no dotted domain
+		"jdoe@":                      false,
+		"@example.test":              false,
+		"jo doe <jdoe@example.test>": false, // a display name
+		"jdoe@example.":              false,
+	} {
+		if got := isCompleteEmailAddress(term); got != want {
+			t.Errorf("isCompleteEmailAddress(%q) = %v, want %v", term, got, want)
+		}
+	}
+}
+
+// TestUserAccountEmailClause pins the clause of an email term. A partial
+// address is a prefix on the root email only. A complete address adds an
+// exact, quoted match on the profile email of any linked identity, in each
+// casing, and "+" is escaped in the bare clause and left as it is in the
+// quoted ones.
+func TestUserAccountEmailClause(t *testing.T) {
+	if got, want := userAccountEmailClause("jdoe@exa"), `email:jdoe@exa*`; got != want {
+		t.Errorf("a partial address: got %s, want %s", got, want)
+	}
+
+	got := userAccountEmailClause("a+b@x.com")
+	alternatives := strings.Split(strings.TrimSuffix(strings.TrimPrefix(got, "("), ")"), " OR ")
+	if !strings.HasPrefix(got, "(") || !strings.HasSuffix(got, ")") || len(alternatives) < 3 {
+		t.Fatalf("a complete address must be a parenthesized OR group: %s", got)
+	}
+	if alternatives[0] != `email:a\+b@x.com*` {
+		t.Errorf("the root clause: got %s", alternatives[0])
+	}
+	seen := map[string]bool{}
+	for _, alternative := range alternatives[1:] {
+		value := strings.TrimPrefix(alternative, "identities.profileData.email:")
+		if value == alternative || !strings.HasPrefix(value, `"`) || !strings.HasSuffix(value, `"`) || strings.Contains(value, `\`) {
+			t.Errorf("a linked email is matched as a quoted exact value, with no operator escaping: %s", alternative)
+		}
+		if !strings.EqualFold(value, `"a+b@x.com"`) {
+			t.Errorf("a casing variant must be the same address: %s", alternative)
+		}
+		seen[value] = true
+	}
+	for _, casing := range []string{`"a+b@x.com"`, `"A+B@X.COM"`} {
+		if !seen[casing] {
+			t.Errorf("the casing %s is not searched: %s", casing, got)
+		}
+	}
+}
+
+// TestBuildUserAccountSearchQuery pins how the terms of an account search are
+// joined: one clause for each term, AND-ed, then the LFID connection clause.
+func TestBuildUserAccountSearchQuery(t *testing.T) {
+	got := buildUserAccountSearchQuery([]string{"joan", "jdoe@exa"})
+	want := `(name:joan* OR given_name:joan* OR family_name:joan* OR username:joan*)` +
+		` AND email:jdoe@exa*` + lfidClause
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
