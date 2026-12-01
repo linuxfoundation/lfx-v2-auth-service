@@ -18,6 +18,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"golang.org/x/oauth2"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
@@ -237,18 +240,22 @@ func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
 
 			// The next request fetches again, for itself.
 			assert.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, read())
-			assert.Equal(t, int32(2), stalled.fetches.Load())
+			require.Eventually(t, func() bool { return stalled.fetches.Load() == 2 }, 5*time.Second, time.Millisecond)
 		})
 	}
 }
 
 // On the Auth0 path, with logging at debug, no log line holds the username,
-// the user ID, a handle or an email of an account that is read, found or not.
+// the user ID, a handle or an email of an account that is read, found or not,
+// and no request to Auth0 records a span: its URL holds the identifier.
 func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 
 	record := `{"user_id":"auth0|jdoe.unique-marker","email":"mail-marker@example.test","identities":[` +
 		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe.unique-marker"},` +
@@ -257,7 +264,8 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 		"/api/v2/users":                          {{status: http.StatusOK, body: "[" + record + "]"}, {status: http.StatusOK, body: "[]"}},
 		"/api/v2/users/auth0|jdoe.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|jdoe.unique-marker"}`}},
 	}}
-	reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api)
+	reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api,
+		otelhttp.WithTracerProvider(provider))
 	handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountReaderForMessageHandler(reader))
 
 	for _, tt := range []struct{ body, want string }{
@@ -276,4 +284,7 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 		assert.NotContains(t, got, absent)
 	}
 	assert.Contains(t, got, `"outcome":"found"`)
+
+	assert.Len(t, api.requests, 5, "the fixture must reach Auth0 for the test to mean anything")
+	assert.Empty(t, recorder.Ended())
 }

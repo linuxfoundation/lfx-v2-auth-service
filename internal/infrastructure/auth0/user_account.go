@@ -8,21 +8,20 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
-	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
-	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
 )
 
-// userAccountReadTimeout bounds one Management API call of the account read.
-const userAccountReadTimeout = 10 * time.Second
-
 // userAccountReader reads users for the account read. It makes the requests
-// of the shared reader through a client of its own that never retries: the
-// account read promises at most two Management API calls a request, and a
-// retry would add calls exactly when Auth0 is failing or throttling.
+// of the shared reader through the client of the user search, for the two
+// things that client does: it never retries, since the account read promises
+// at most two Management API calls a request and a retry would add calls
+// exactly when Auth0 is failing or throttling; and it records no span, since
+// the request URL holds the username or the user ID that is looked up.
 type userAccountReader struct {
 	reader *userReaderWriter
 	tokens managementTokenSource
@@ -48,16 +47,13 @@ func NewUserAccountLookup(ctx context.Context, domain string) (port.UserAccountR
 }
 
 // newUserAccountReader builds the reader. base is the transport under the
-// client's instrumentation (nil for the default).
-func newUserAccountReader(domain string, tokens managementTokenSource, base http.RoundTripper) *userAccountReader {
+// client's instrumentation (nil for the default); extra options exist for
+// tests.
+func newUserAccountReader(domain string, tokens managementTokenSource, base http.RoundTripper, extra ...otelhttp.Option) *userAccountReader {
 	return &userAccountReader{
 		reader: &userReaderWriter{
-			config: Config{Domain: domain},
-			httpClient: httpclient.NewClient(httpclient.Config{
-				Timeout:    userAccountReadTimeout,
-				MaxRetries: 0,
-				Transport:  base,
-			}),
+			config:        Config{Domain: domain},
+			httpClient:    newUserSearchHTTPClient(base, extra...),
 			errorResponse: NewErrorResponse(),
 		},
 		tokens: tokens,

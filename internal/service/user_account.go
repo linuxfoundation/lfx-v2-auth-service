@@ -143,18 +143,29 @@ type userAccountLookup struct {
 // two typed fields and never takes a value for a token, so a username or a
 // user ID is read as what it is, whatever its shape.
 func parseUserAccountReadRequest(data []byte) (userAccountLookup, bool) {
-	var request api.UserAccountReadRequest
+	// Raw, so that a field counts as set when its key is present, whatever its
+	// value: an empty or null field beside the other one is two fields.
+	var request struct {
+		UserID   json.RawMessage `json:"user_id"`
+		Username json.RawMessage `json:"username"`
+	}
 	if !decodeUserAccountRequest(data, &request) {
 		return userAccountLookup{}, false
 	}
 
-	// A field that is present and blank counts as set: it is refused, not ignored.
+	var value string
 	switch {
-	case request.UserID != "" && request.Username == "":
-		userID := strings.TrimSpace(request.UserID)
+	case request.UserID != nil && request.Username == nil:
+		if json.Unmarshal(request.UserID, &value) != nil {
+			return userAccountLookup{}, false
+		}
+		userID := strings.TrimSpace(value)
 		return userAccountLookup{by: "user_id", value: userID}, isUserAccountUserID(userID)
-	case request.Username != "" && request.UserID == "":
-		username := strings.TrimSpace(request.Username)
+	case request.Username != nil && request.UserID == nil:
+		if json.Unmarshal(request.Username, &value) != nil {
+			return userAccountLookup{}, false
+		}
+		username := strings.TrimSpace(value)
 		return userAccountLookup{by: "username", value: username}, isUserAccountUsername(username)
 	}
 	return userAccountLookup{}, false
@@ -262,7 +273,16 @@ func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup
 		target = found
 	}
 
-	return reader.GetUser(ctx, target)
+	user, err := reader.GetUser(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	// The search and the read are two moments: a record that no longer holds
+	// the username when it is read is another account's, not the one asked for.
+	if lookup.by == "username" && userAccountUsername(user) != lookup.value {
+		return nil, errs.NewNotFound("the record no longer holds the username")
+	}
+	return user, nil
 }
 
 // toUserAccount maps a user record to the reply of the account read.

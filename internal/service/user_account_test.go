@@ -145,7 +145,7 @@ func TestGetUserAccount_ByUsername_SearchesThenReadsCurrentRecord(t *testing.T) 
 }
 
 func TestGetUserAccount_TwoDotInputsAreNeverTokens(t *testing.T) {
-	record := &model.User{UserID: "auth0|first.middle.last"}
+	record := &model.User{UserID: "auth0|first.middle.last", Username: "first.middle.last"}
 
 	t.Run("username", func(t *testing.T) {
 		var searched string
@@ -229,6 +229,19 @@ func TestGetUserAccount_NotFound(t *testing.T) {
 			},
 		},
 		{name: "by username, the read finds no account", body: `{"username":"jdoe"}`, search: found, get: missing},
+		{
+			// The login was unlinked between the search and the read.
+			name:   "by username, the record that is read no longer holds the username",
+			body:   `{"username":"jdoe"}`,
+			search: found,
+			get: func(context.Context, *model.User) (*model.User, error) {
+				return &model.User{
+					UserID:       "github|4242",
+					PrimaryEmail: "other@example.test",
+					Identities:   []model.Identity{{Provider: "github", IdentityID: "4242", Connection: "github"}},
+				}, nil
+			},
+		},
 		{name: "by user id", body: `{"user_id":"auth0|jdoe"}`, get: missing},
 	}
 
@@ -311,6 +324,12 @@ func TestGetUserAccount_InvalidRequest(t *testing.T) {
 		`{"user_id":"."}`,
 		`{"user_id":".."}`,
 		`{"user_id":"by-private-marker"}`,
+		// A key that is present counts as a field that is set.
+		`{"user_id":"","username":"jdoe"}`,
+		`{"user_id":"auth0|jdoe","username":""}`,
+		`{"user_id":null,"username":"jdoe"}`,
+		`{"username":null}`,
+		`{"username":42}`,
 		// A byte that is not UTF-8: the decoder would repair it into a valid ID.
 		"{\"user_id\":\"auth0|j\xffdoe\"}",
 	}

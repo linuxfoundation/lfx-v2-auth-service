@@ -38,8 +38,9 @@ Exactly one of the two fields:
 | `user_id` | string | The account's ID at the identity provider. After trimming: 1 to 255 bytes, no white space, no control character, not `.` or `..`, and not starting with `by-` |
 | `username` | string | The LFID username, matched exactly and case-sensitively. After trimming: 1 to 128 characters, each a letter, a digit or one of `. _ - + ' @` |
 
-Any other field is ignored. The fields are typed: a value is never read as a token, so a username or a user ID with
-two dots in it (`first.middle.last`) is read as what it is.
+Any other field is ignored. A field whose key is present counts as set, even with an empty or null value. The fields
+are typed: a value is never read as a token, so a username or a user ID with two dots in it (`first.middle.last`) is
+read as what it is.
 
 ### Read Reply
 
@@ -99,7 +100,8 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 ### Read Notes
 
 - The reply is the account's current record. A username is first resolved by search, which only finds the account;
-  the record is then read by ID, so a block set a moment ago shows.
+  the record is then read by ID, so a block set a moment ago shows. If that record no longer holds the username,
+  the reply is `user not found`.
 - The identity provider's search is eventually consistent: an account created or linked moments ago can be
   `user not found` by `username`. By `user_id` it cannot.
 - A username that holds a character outside the allowed set is `invalid request`; such an account can be read by
@@ -107,9 +109,10 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 - The username search is the one the other reads use. For a username made only of digits that equals the ID of
   another account's social login, it can reply `user not found`.
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
-  record. The reply, emails and handles are not logged. With Auth0, a username or a user ID appears only redacted, at
-  debug level. The mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for
-  in its own log lines.
+  record. The reply, emails and handles are not logged, and the requests to the identity provider record no span,
+  since their URL holds the identifier. With Auth0, a username or a user ID appears only redacted, at debug level. The
+  mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for in its own log
+  lines.
 - Requests to the identity provider are the same two the other reads make (a search by username and a read by ID),
   with the service's own credentials. Each is sent once: this subject does not retry a failed or throttled request.
 

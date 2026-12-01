@@ -246,7 +246,7 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 		if errExact != nil {
 			return nil, errors.NewServiceUnavailable(api.ErrUserAccountSearchUnavailable)
 		}
-		users = mergeAuth0Users(exact, users)
+		users = mergeAuth0Users(usersWithUsername(exact, terms[0]), users)
 	}
 
 	// The shared ranking has email steps. No email takes part in this search,
@@ -270,6 +270,27 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 		"results", len(matches),
 	)
 	return matches, nil
+}
+
+// usersWithUsername keeps the users whose LFID or root username is username,
+// without regard to case. Auth0 matches identities.user_id and
+// identities.connection independently, not as one identity, so the exact
+// lookup also returns an account whose other login has that ID.
+func usersWithUsername(users []Auth0User, username string) []Auth0User {
+	kept := make([]Auth0User, 0, len(users))
+	for _, user := range users {
+		named := strings.EqualFold(user.Username, username)
+		for _, identity := range user.Identities {
+			if identity.Connection == constants.Auth0UsernamePasswordConnection &&
+				strings.EqualFold(databaseIdentityUsername(identity.UserID), username) {
+				named = true
+			}
+		}
+		if named {
+			kept = append(kept, user)
+		}
+	}
+	return kept
 }
 
 // fetch runs one Management API user search for user.search. A failure is

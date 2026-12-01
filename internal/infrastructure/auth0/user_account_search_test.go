@@ -241,6 +241,30 @@ func TestSearchAccounts_Results(t *testing.T) {
 			userSearchFinds: "zed",
 		},
 		{
+			name: "the exact username is merged in, outside the prefix page",
+			api: &fakeManagementAPI{respond: func(q string) (int, string) {
+				if strings.HasPrefix(q, "(username:joan OR") {
+					return http.StatusOK, "[" + userJSON("joan") + "]"
+				}
+				return http.StatusOK, "[" + userJSON("joanna") + "]"
+			}},
+			query: "joan",
+			want:  "joan,joanna",
+		},
+		{
+			// Auth0 matches the ID and the connection on different identities.
+			name: "an exact hit on another login's ID is left out",
+			api: &fakeManagementAPI{respond: func(q string) (int, string) {
+				if strings.HasPrefix(q, "(username:4242 OR") {
+					return http.StatusOK, `[{"user_id":"github|4242","name":"Alex","identities":[` +
+						`{"connection":"github","user_id":4242},` +
+						`{"connection":"Username-Password-Authentication","user_id":"alex"}]}]`
+				}
+				return http.StatusOK, "[]"
+			}},
+			query: "4242",
+		},
+		{
 			// With the email steps of user.search, zed would come second.
 			name: "ranks exact username, username prefix, then the rest, without the email",
 			api: &fakeManagementAPI{body: `[
