@@ -195,14 +195,22 @@ type userAccountSearch struct {
 	search *userSearch
 }
 
+// isUserAccountSearchChar reports whether r may appear in a term of the
+// account search: what a name or an LFID holds. It is narrower than
+// isUserSearchChar, whose "+", "_" and "@" serve the email search of
+// user.search, which this search does not do.
+func isUserAccountSearchChar(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '\''
+}
+
 // parseUserAccountSearchTerms applies the term rules of user.search to a query
-// of the account search, and refuses one that holds "@": the account search
-// does not search email addresses.
+// of the account search, with its own term characters, and refuses a query
+// that holds "@": the account search does not search email addresses.
 func parseUserAccountSearchTerms(query string) ([]string, error) {
 	if strings.Contains(query, "@") {
 		return nil, errors.NewValidation("query must not contain @")
 	}
-	return parseUserSearchTerms(query)
+	return parseSearchTerms(query, isUserAccountSearchChar)
 }
 
 // ValidateAccountQuery reports whether SearchAccounts would refuse query,
@@ -376,11 +384,16 @@ func isUserSearchChar(r rune) bool {
 // terms. Terms shorter than userSearchMinTermLength are dropped, since the user
 // is typically still typing them; at least one longer term must remain.
 func parseUserSearchTerms(input string) ([]string, error) {
+	return parseSearchTerms(input, isUserSearchChar)
+}
+
+// parseSearchTerms is parseUserSearchTerms for a given set of term characters.
+func parseSearchTerms(input string, isTermChar func(rune) bool) ([]string, error) {
 	if utf8.RuneCountInString(input) > userSearchMaxQueryLength {
 		return nil, errors.NewValidation("query is too long")
 	}
 
-	fields := strings.FieldsFunc(strings.ToLower(input), func(r rune) bool { return !isUserSearchChar(r) })
+	fields := strings.FieldsFunc(strings.ToLower(input), func(r rune) bool { return !isTermChar(r) })
 	if len(fields) > userSearchMaxRawFields {
 		return nil, errors.NewValidation("query has too many words")
 	}

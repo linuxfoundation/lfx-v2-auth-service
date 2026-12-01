@@ -6,18 +6,23 @@ package auth0
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
 )
 
-// userAccountReader reads users for the account read. It makes the requests
-// of the shared reader through the client of the user search, for the two
+// userAccountReader reads users for the account read. It makes its requests
+// through the client of the user search, for the two
 // things that client does: it never retries, since the account read promises
 // at most two Management API calls a request and a retry would add calls
 // exactly when Auth0 is failing or throttling; and it records no span, since
@@ -123,12 +128,56 @@ func (r *userAccountReader) withToken(ctx context.Context, user *model.User) err
 	return nil
 }
 
-// SearchUser searches Auth0 as the shared reader does, with one request.
+// quoteIdentityID renders id as a quoted exact value of an Auth0 search query.
+// Inside the quotes only the backslash and the quote need escaping, so an ID
+// with signs, spaces or words that are query operators stays a literal value.
+func quoteIdentityID(id string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(id) + `"`
+}
+
+// SearchUser finds the account that holds user.Username as its LFID, with one
+// request. Unlike the shared reader it sends the username as a quoted exact
+// value, since the account read accepts any username, and it looks through
+// every result for the one whose database identity has that ID: Auth0 matches
+// identities.user_id on every identity, so another account's login can match.
 func (r *userAccountReader) SearchUser(ctx context.Context, user *model.User, criteria string) (*model.User, error) {
+	if criteria != constants.CriteriaTypeUsername {
+		return nil, errors.NewValidation(fmt.Sprintf("invalid criteria type: %s", criteria))
+	}
 	if err := r.withToken(ctx, user); err != nil {
 		return nil, err
 	}
-	return r.reader.SearchUser(ctx, user, criteria)
+
+	endpoint := fmt.Sprintf("https://%s/api/v2/users?q=%s&search_engine=v3",
+		r.reader.config.Domain,
+		url.QueryEscape("identities.user_id:"+quoteIdentityID(user.Username)),
+	)
+
+	var users []Auth0User
+	statusCode, errCall := httpclient.NewAPIRequest(
+		r.reader.httpClient,
+		httpclient.WithMethod(http.MethodGet),
+		httpclient.WithURL(endpoint),
+		httpclient.WithToken(user.Token),
+		httpclient.WithDescription("search user account"),
+	).Call(ctx, &users)
+	if errCall != nil {
+		slog.ErrorContext(ctx, "failed to search user account",
+			"error", errCall,
+			"status_code", statusCode,
+		)
+		return nil, errors.NewUnexpected("failed to search user", errCall)
+	}
+
+	for i := range users {
+		for _, identity := range users[i].Identities {
+			if identity.Connection == constants.Auth0UsernamePasswordConnection &&
+				identityIDString(identity.UserID) == user.Username {
+				return users[i].ToUser(), nil
+			}
+		}
+	}
+	return nil, errors.NewNotFound("user not found")
 }
 
 // GetUser reads the user record as the shared reader does, with one request.

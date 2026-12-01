@@ -182,16 +182,15 @@ func isUserAccountUserID(s string) bool {
 	return !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
-// isUserAccountUsername reports whether s may be searched as an LF username.
-// This is an allowlist, the one user.search applies to a term, because the
-// value becomes part of a search query at the identity provider.
+// isUserAccountUsername reports whether s may be looked up as an LF username.
+// Usernames issued long ago hold almost any character, spaces included, so
+// only control characters are refused: the Auth0 reader of the account read
+// sends the value quoted, as an exact value, never as query syntax.
 func isUserAccountUsername(s string) bool {
 	if s == "" || utf8.RuneCountInString(s) > userAccountUsernameMaxLength {
 		return false
 	}
-	return !strings.ContainsFunc(s, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("._-+'@", r)
-	})
+	return !strings.ContainsFunc(s, unicode.IsControl)
 }
 
 // GetUserAccount handles lfx.auth-service.user_account.read: one account's LF

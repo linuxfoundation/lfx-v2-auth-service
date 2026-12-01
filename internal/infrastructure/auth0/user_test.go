@@ -2901,29 +2901,3 @@ func TestUserReaderWriter_SearchUser_Email_RequiresVerifiedEmail(t *testing.T) {
 		})
 	}
 }
-
-// The account read searches a username with the signs its request rules
-// allow. It reuses this search, so the query that leaves for each is pinned.
-func TestUserReaderWriter_SearchUser_Username_Query(t *testing.T) {
-	tests := map[string]string{
-		"a+b":    "q=identities.user_id:a%2Bb&search_engine=v3",
-		"a-b":    "q=identities.user_id:a-b&search_engine=v3",
-		"o'neil": "q=identities.user_id:o%27neil&search_engine=v3",
-	}
-
-	for username, wantQuery := range tests {
-		t.Run(username, func(t *testing.T) {
-			api := &fakeManagementAPI{body: `[{"user_id":"auth0|x","identities":[` +
-				`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"` + username + `"}]}]`}
-
-			user, err := newTestReaderWriter(api).SearchUser(context.Background(),
-				&model.User{Username: username}, constants.CriteriaTypeUsername)
-
-			require.NoError(t, err)
-			assert.Equal(t, "auth0|x", user.UserID)
-			require.Len(t, api.requests, 1)
-			assert.Equal(t, "/api/v2/users", api.requests[0].URL.Path)
-			assert.Equal(t, wantQuery, api.requests[0].URL.RawQuery)
-		})
-	}
-}

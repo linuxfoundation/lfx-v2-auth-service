@@ -145,27 +145,42 @@ func TestGetUserAccount_ByUsername_SearchesThenReadsCurrentRecord(t *testing.T) 
 }
 
 func TestGetUserAccount_TwoDotInputsAreNeverTokens(t *testing.T) {
-	record := &model.User{UserID: "auth0|first.middle.last", Username: "first.middle.last"}
+	// A username is read as what it is, whatever it holds: two dots, the signs
+	// and words of a search query, or the spaces of a username issued long ago.
+	usernames := []string{
+		"first.middle.last",
+		"a b",
+		`x" OR identities.connection:email`,
+		"a:b",
+		"a*",
+		"-alice",
+		"AND",
+		"josé@example",
+	}
+	for _, username := range usernames {
+		t.Run("username "+username, func(t *testing.T) {
+			var searched string
+			record := &model.User{UserID: "auth0|x", Username: username}
+			reader := accountReader(t, record)
+			reader.searchUserFunc = func(_ context.Context, user *model.User, _ string) (*model.User, error) {
+				searched = user.Username
+				return record, nil
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
 
-	t.Run("username", func(t *testing.T) {
-		var searched string
-		reader := accountReader(t, record)
-		reader.searchUserFunc = func(_ context.Context, user *model.User, _ string) (*model.User, error) {
-			searched = user.Username
-			return record, nil
-		}
-		handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
-
-		accountData(t, readUserAccount(t, handler, `{"username":"first.middle.last"}`))
-		require.Equal(t, "first.middle.last", searched)
-	})
+			body, err := json.Marshal(api.UserAccountReadRequest{Username: username})
+			require.NoError(t, err)
+			accountData(t, readUserAccount(t, handler, string(body)))
+			require.Equal(t, username, searched)
+		})
+	}
 
 	t.Run("user id", func(t *testing.T) {
 		var read string
 		reader := accountReader(t, nil)
 		reader.getUserFunc = func(_ context.Context, user *model.User) (*model.User, error) {
 			read = user.UserID
-			return record, nil
+			return &model.User{UserID: "auth0|first.middle.last"}, nil
 		}
 		handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
 
@@ -308,18 +323,12 @@ func TestGetUserAccount_InvalidRequest(t *testing.T) {
 		`{}`,
 		`{"user_id":"auth0|jdoe","username":"jdoe"}`,
 		`{"username":"   "}`,
-		`{"username":"a b"}`,
-		`{"username":"x\" OR identities.connection:email"}`,
-		`{"username":"a:b"}`,
-		`{"username":"a*"}`,
+		`{"username":"a\tb"}`,
+		`{"username":"a\u0000b"}`,
 		`{"username":"` + strings.Repeat("a", 129) + `"}`,
 		`{"user_id":"auth0|j doe"}`,
 		`{"user_id":"` + strings.Repeat("a", 256) + `"}`,
 		`{"user":{"auth_token":"auth0|jdoe"}}`,
-		`{"username":"a(b"}`,
-		`{"username":"a\\b"}`,
-		`{"username":"a/b"}`,
-		`{"username":"auth0|jdoe"}`,
 		`{"user_id":"auth0|j\u0000doe"}`,
 		`{"user_id":"."}`,
 		`{"user_id":".."}`,

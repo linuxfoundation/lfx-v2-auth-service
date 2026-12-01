@@ -7,6 +7,10 @@ LFID username, the other finds accounts by name.
 identity, so the service answers whoever asks. They are for **trusted internal services only**: the calling service
 authorizes the person on whose behalf it asks, and is the one that can record who looked up whom.
 
+**Not for self-service features:** these subjects MUST NOT be used to build a user type-ahead or a user search for
+self-service workflows (the project and company lenses), such as committee or group management, project or company
+access control, or any user-facing "add" or "invite a user" flow.
+
 Both subjects reply with fixed error strings. No text from the identity provider and no value from the request is ever
 part of a reply, so a caller can compare the `error` field with the strings listed here. Go callers on this module's
 Go version or newer can import the subject names from `pkg/constants` and the request types, reply types and error
@@ -36,7 +40,7 @@ Exactly one of the two fields:
 | Field | Type | Description |
 | --- | --- | --- |
 | `user_id` | string | The account's ID at the identity provider. After trimming: 1 to 255 bytes, no white space, no control character, not `.` or `..`, and not starting with `by-` |
-| `username` | string | The LFID username, matched exactly and case-sensitively. After trimming: 1 to 128 characters, each a letter, a digit or one of `. _ - + ' @` |
+| `username` | string | The LFID username, matched exactly and case-sensitively. After trimming: 1 to 128 characters, no control character. Usernames issued long ago hold almost any other character, spaces included, and all of them can be read |
 
 Any other field is ignored. A field whose key is present counts as set, even with an empty or null value. The fields
 are typed: a value is never read as a token, so a username or a user ID with two dots in it (`first.middle.last`) is
@@ -104,17 +108,14 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
   the reply is `user not found`.
 - The identity provider's search is eventually consistent: an account created or linked moments ago can be
   `user not found` by `username`. By `user_id` it cannot.
-- A username that holds a character outside the allowed set is `invalid request`; such an account can be read by
-  `user_id`.
-- The username search is the one the other reads use. For a username made only of digits that equals the ID of
-  another account's social login, it can reply `user not found`.
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
   record. The reply, emails and handles are not logged, and the requests to the identity provider record no span,
   since their URL holds the identifier. With Auth0, a username or a user ID appears only redacted, at debug level. The
   mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for in its own log
   lines.
-- Requests to the identity provider are the same two the other reads make (a search by username and a read by ID),
-  with the service's own credentials. Each is sent once: this subject does not retry a failed or throttled request.
+- A read makes at most two requests to the identity provider, with the service's own credentials: a search for the
+  username, sent as a quoted exact value so that no character of it is read as query syntax, and a read of the record
+  by ID. Each is sent once: this subject does not retry a failed or throttled request.
 
 ---
 
@@ -177,9 +178,10 @@ nats request lfx.auth-service.user_account.search '{"query":"jo doe"}'
 
 ### Matching
 
-- The term rules are those of [`user.search`](user_search.md): the query is lowercased and split into terms on any
-  character outside letters, digits and `. _ - + '`. Terms shorter than 3 characters are ignored and at least one
-  longer term is required; at most 4 such terms and 10 words are accepted.
+- The query is lowercased and split into terms on any character outside letters, digits and `. - '`, which is what a
+  name or an LFID holds. Terms shorter than 3 characters are ignored and at least one longer term is required; at most
+  4 such terms and 10 words are accepted. These are the term rules of [`user.search`](user_search.md) with a narrower
+  set of characters: `+` and `_` separate terms here.
 - Each term is a **prefix** match on the record's `name`, `given_name`, `family_name` or `username`, and all terms
   must match (AND). How a term matches inside `name`, for example whether it matches the second word of a full name,
   is the identity provider's behavior and has not been verified.
@@ -236,8 +238,7 @@ environment variable: changing them changes what these subjects promise, so it g
 The bound covers these two subjects only. A lookup by email first calls
 [`email_to_sub`](email_lookups.md), which this service does not rate-limit.
 
-The LFX MCP server, the first consumer, caps the identifiers of one call, sends them one at a time, does not retry,
-and stops at the first `unavailable` reply and at any failure reply of the email lookup.
+The LFX MCP server, the first consumer, makes one lookup per tool call and does not retry a failed one.
 
 ---
 

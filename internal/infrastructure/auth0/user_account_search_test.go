@@ -94,6 +94,17 @@ func TestSearchAccounts_Queries(t *testing.T) {
 			},
 		},
 		{
+			// What a name holds stays in a term; the signs of an email address
+			// separate terms, as any other character does.
+			name:  "term characters",
+			query: "O'Neil_Smith-Jones+j.doe",
+			want: []string{
+				`(name:o'neil* OR given_name:o'neil* OR family_name:o'neil* OR username:o'neil*)` +
+					` AND (name:smith\-jones* OR given_name:smith\-jones* OR family_name:smith\-jones* OR username:smith\-jones*)` +
+					` AND (name:j.doe* OR given_name:j.doe* OR family_name:j.doe* OR username:j.doe*)` + lfidClause,
+			},
+		},
+		{
 			name:  "terms are AND-ed",
 			query: "Joan Doe",
 			want: []string{
@@ -303,7 +314,7 @@ func TestSearchAccounts_Results(t *testing.T) {
 // A refused query never reaches Auth0, and ValidateAccountQuery refuses the
 // same queries as the search.
 func TestSearchAccounts_RefusedQueries(t *testing.T) {
-	for _, query := range []string{"jdoe@example.test", "jdoe@exa", "jo", "", "aaa bbb ccc ddd eee"} {
+	for _, query := range []string{"jdoe@example.test", "jdoe@exa", "jo", "", "aaa bbb ccc ddd eee", "jo_d+oe"} {
 		t.Run(query, func(t *testing.T) {
 			api := &fakeManagementAPI{body: `[]`}
 			accounts, _ := newTestAccountSearch(api, &recordingAuthorizer{})

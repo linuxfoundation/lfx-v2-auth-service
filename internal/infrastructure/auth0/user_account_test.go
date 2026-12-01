@@ -6,6 +6,7 @@ package auth0
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"io"
 	"log/slog"
@@ -23,8 +24,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"golang.org/x/oauth2"
 
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 )
 
 // accountMessage is a request on the account read subject.
@@ -161,6 +164,77 @@ func TestUserAccountReader_NeverRetries(t *testing.T) {
 	}
 }
 
+// The account read accepts any username, so its reader sends the username as
+// a quoted exact value, and takes the account whose database identity has it.
+func TestUserAccountReader_UsernameSearch(t *testing.T) {
+	lfid := func(userID, username string) string {
+		id, err := json.Marshal(username)
+		require.NoError(t, err)
+		return `{"user_id":"` + userID + `","identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":` + string(id) + `}]}`
+	}
+
+	queries := map[string]string{
+		"a+b":     `identities.user_id:"a+b"`,
+		"a-b":     `identities.user_id:"a-b"`,
+		"o'neil":  `identities.user_id:"o'neil"`,
+		"-alice":  `identities.user_id:"-alice"`,
+		"+x":      `identities.user_id:"+x"`,
+		"AND":     `identities.user_id:"AND"`,
+		"jo doe":  `identities.user_id:"jo doe"`,
+		`jo"doe`:  `identities.user_id:"jo\"doe"`,
+		`jo\doe`:  `identities.user_id:"jo\\doe"`,
+		"a:b*(c)": `identities.user_id:"a:b*(c)"`,
+	}
+	for username, wantQuery := range queries {
+		t.Run(username, func(t *testing.T) {
+			api := &fakeManagementAPI{body: "[" + lfid("auth0|x", username) + "]"}
+			reader := newUserAccountReader(testImpersonationDomain, searchTokenSource{token: "m2m-token"}, api)
+
+			user, err := reader.SearchUser(context.Background(), &model.User{Username: username}, constants.CriteriaTypeUsername)
+
+			require.NoError(t, err)
+			assert.Equal(t, "auth0|x", user.UserID)
+			require.Len(t, api.requests, 1)
+			assert.Equal(t, "/api/v2/users", api.requests[0].URL.Path)
+			assert.Equal(t, wantQuery, api.requests[0].URL.Query().Get("q"))
+			assert.Equal(t, "v3", api.requests[0].URL.Query().Get("search_engine"))
+		})
+	}
+
+	// Auth0 matches identities.user_id on every identity of every account.
+	results := map[string]struct {
+		body string
+		want string
+	}{
+		"another account's login has that ID": {
+			body: `[{"user_id":"github|12345","identities":[{"connection":"github","provider":"github","user_id":12345},` +
+				`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"alex"}]},` + lfid("auth0|wanted", "12345") + `]`,
+			want: "auth0|wanted",
+		},
+		"only another account's login has that ID": {
+			body: `[{"user_id":"github|12345","identities":[{"connection":"github","provider":"github","user_id":"12345"}]}]`,
+		},
+		"an ID that only resembles it": {body: "[" + lfid("auth0|other", "12345 ") + "," + lfid("auth0|upper", "ABC") + "]"},
+		"no account at all":            {body: `[]`},
+	}
+	for name, tt := range results {
+		t.Run(name, func(t *testing.T) {
+			api := &fakeManagementAPI{body: tt.body}
+			reader := newUserAccountReader(testImpersonationDomain, searchTokenSource{token: "m2m-token"}, api)
+
+			user, err := reader.SearchUser(context.Background(), &model.User{Username: "12345"}, constants.CriteriaTypeUsername)
+
+			if tt.want == "" {
+				var notFound errors.NotFound
+				require.ErrorAs(t, err, &notFound)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, user.UserID)
+		})
+	}
+}
+
 // stalledTokenSource is a token endpoint that does not answer until released,
 // and then fails. It counts the fetches it was asked for.
 type stalledTokenSource struct {
@@ -257,21 +331,21 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 
-	record := `{"user_id":"auth0|jdoe.unique-marker","email":"mail-marker@example.test","identities":[` +
-		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe.unique-marker"},` +
+	record := `{"user_id":"auth0|id.unique-marker","email":"mail-marker@example.test","identities":[` +
+		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe unique-marker"},` +
 		`{"connection":"github","provider":"github","user_id":4242,"profileData":{"nickname":"handle-marker"}}]}`
 	api := &scriptedAPI{scripts: map[string][]scriptedAnswer{
-		"/api/v2/users":                          {{status: http.StatusOK, body: "[" + record + "]"}, {status: http.StatusOK, body: "[]"}},
-		"/api/v2/users/auth0|jdoe.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|jdoe.unique-marker"}`}},
+		"/api/v2/users":                        {{status: http.StatusOK, body: "[" + record + "]"}, {status: http.StatusOK, body: "[]"}},
+		"/api/v2/users/auth0|id.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|id.unique-marker"}`}},
 	}}
 	reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api,
 		otelhttp.WithTracerProvider(provider))
 	handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountReaderForMessageHandler(reader))
 
 	for _, tt := range []struct{ body, want string }{
-		{`{"username":"jdoe.unique-marker"}`, `"handle":"handle-marker"`},
-		{`{"username":"jdoe.unique-marker"}`, `"error":"user not found"`},
-		{`{"user_id":"auth0|jdoe.unique-marker"}`, `"error":"user account read is unavailable"`},
+		{`{"username":"jdoe unique-marker"}`, `"handle":"handle-marker"`},
+		{`{"username":"jdoe unique-marker"}`, `"error":"user not found"`},
+		{`{"user_id":"auth0|id.unique-marker"}`, `"error":"user account read is unavailable"`},
 		{`{"user_id":"auth0|missing.unique-marker"}`, `"error":"user not found"`},
 	} {
 		reply, err := handler.GetUserAccount(context.Background(), accountMessage{data: tt.body})
