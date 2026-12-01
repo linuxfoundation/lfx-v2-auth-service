@@ -5,11 +5,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	domainservice "github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 )
 
@@ -99,12 +102,13 @@ func (okMessageHandler) ImpersonateUser(context.Context, port.TransportMessenger
 // answered with.
 type recordingMessenger struct {
 	subject   string
+	data      string
 	responses []string
 }
 
 func (r *recordingMessenger) Subject() string { return r.subject }
 
-func (r *recordingMessenger) Data() []byte { return nil }
+func (r *recordingMessenger) Data() []byte { return []byte(r.data) }
 
 func (r *recordingMessenger) Respond(data []byte) error {
 	r.responses = append(r.responses, string(data))
@@ -149,4 +153,44 @@ func TestUnknownSubjectStillAnswers(t *testing.T) {
 	service.HandleMessage(context.Background(), msg)
 
 	require.Equal(t, []string{`{"error":"unknown subject"}`}, msg.responses)
+}
+
+// failingUserReader is a shared reader that fails the test if the account read
+// reaches it.
+type failingUserReader struct{ t *testing.T }
+
+func (f failingUserReader) GetUser(context.Context, *model.User) (*model.User, error) {
+	f.t.Error("the shared reader must not serve the account read")
+	return nil, errors.New("unexpected GetUser call")
+}
+
+func (f failingUserReader) SearchUser(context.Context, *model.User, string) (*model.User, error) {
+	f.t.Error("the shared reader must not serve the account read")
+	return nil, errors.New("unexpected SearchUser call")
+}
+
+func (f failingUserReader) MetadataLookup(context.Context, string, ...string) (*model.User, error) {
+	f.t.Error("the account lookup must not look a token up")
+	return nil, errors.New("unexpected MetadataLookup call")
+}
+
+// The account lookup is no condition of start-up. When it could not be built,
+// its two subjects reply unavailable, and the account read does not fall back
+// to the shared reader.
+func TestUserAccountLookupOptions_Unavailable(t *testing.T) {
+	opts := userAccountLookupOptions(context.Background(), nil, nil, errors.New("failed to create M2M token manager"))
+	handler := domainservice.NewMessageHandlerOrchestrator(append(opts,
+		domainservice.WithUserReaderForMessageHandler(failingUserReader{t: t}))...)
+
+	for _, body := range []string{`{"user_id":"auth0|jdoe"}`, `{"username":"jdoe"}`} {
+		msg := &recordingMessenger{subject: constants.UserAccountReadSubject, data: body}
+		reply, err := handler.GetUserAccount(context.Background(), msg)
+		require.NoError(t, err)
+		require.Equal(t, `{"success":false,"error":"user account read is unavailable"}`, string(reply))
+	}
+
+	msg := &recordingMessenger{subject: constants.UserAccountSearchSubject, data: `{"query":"jo doe"}`}
+	reply, err := handler.SearchUserAccounts(context.Background(), msg)
+	require.NoError(t, err)
+	require.Equal(t, `{"success":false,"error":"user account search is unavailable"}`, string(reply))
 }

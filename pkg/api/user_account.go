@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 // Package api holds the request and reply types of the auth service's
-// account lookup subjects, so that a Go consumer imports the contract instead
-// of restating it. The subject names are in pkg/constants.
+// account lookup subjects, so that a Go consumer on this module's Go version
+// or newer imports the contract instead of restating it. The subject names are
+// in pkg/constants.
 //
 // The package imports the standard library only, and must stay that way: a
 // consumer that imports it should not inherit the service's dependencies.

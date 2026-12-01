@@ -8,8 +8,9 @@ identity, so the service answers whoever asks. They are for **trusted internal s
 authorizes the person on whose behalf it asks, and is the one that can record who looked up whom.
 
 Both subjects reply with fixed error strings. No text from the identity provider and no value from the request is ever
-part of a reply, so a caller can compare the `error` field with the strings listed here. Go callers can import the
-subject names from `pkg/constants` and the request types, reply types and error strings from `pkg/api`.
+part of a reply, so a caller can compare the `error` field with the strings listed here. Go callers on this module's
+Go version or newer can import the subject names from `pkg/constants` and the request types, reply types and error
+strings from `pkg/api`.
 
 ---
 
