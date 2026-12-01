@@ -203,14 +203,22 @@ func isUserAccountSearchChar(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '\''
 }
 
+// isUserAccountSearchSeparator reports whether r ends a word of an account
+// search query: white space, and the marks that surround an address or a name
+// in pasted text and are no part of either.
+func isUserAccountSearchSeparator(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(`,;:<>()[]"`, r)
+}
+
 // parseUserAccountSearchTerms splits a query of the account search into terms
 // by the rules of user.search. A word that holds "@" is an email term and is
-// kept whole; any other word is a name term and is split further on the
-// characters a name cannot hold.
+// kept whole, with every character of the address: splitting it on the
+// characters a name cannot hold would search another address. Any other word
+// is a name term and is split further on those characters.
 func parseUserAccountSearchTerms(query string) ([]string, error) {
 	return searchTerms(query, func(lowered string) []string {
 		var fields []string
-		for _, word := range strings.FieldsFunc(lowered, func(r rune) bool { return !isUserSearchChar(r) }) {
+		for _, word := range strings.FieldsFunc(lowered, isUserAccountSearchSeparator) {
 			if strings.Contains(word, "@") {
 				fields = append(fields, word)
 				continue
@@ -481,8 +489,9 @@ func searchTerms(input string, split func(lowered string) []string) ([]string, e
 
 // luceneSpecialChars are the characters Lucene query syntax treats as operators.
 // They are escaped so user input can only ever be a literal prefix.
-// Terms come from the isUserSearchChar allowlist, so only - and + can reach
-// the escaper today; the full set is kept as defense in depth.
+// Terms of user.search come from the isUserSearchChar allowlist, so only - and
+// + reach the escaper there; an email term of the account search keeps every
+// character of its address, so any of them can reach it.
 const luceneSpecialChars = `+-&|!(){}[]^"~*?:\/`
 
 // escapeLucene backslash-escapes every Lucene operator character in term.

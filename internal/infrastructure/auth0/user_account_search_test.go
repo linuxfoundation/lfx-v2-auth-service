@@ -103,6 +103,24 @@ func TestSearchAccounts_Queries(t *testing.T) {
 			emailTerm: true,
 		},
 		{
+			// An email term keeps every character of its address: "%" is
+			// legal there, and splitting on it would search b@exa instead.
+			name:      "an address with a character a name cannot hold",
+			query:     "A%B@Exa",
+			want:      []string{`email:a%b@exa*` + lfidClause},
+			emailTerm: true,
+		},
+		{
+			// The marks around a pasted address are no part of it.
+			name:  "a name and an address in angle brackets",
+			query: "Joan <jdoe@exa>;",
+			want: []string{
+				`(name:joan* OR given_name:joan* OR family_name:joan* OR username:joan*)` +
+					` AND email:jdoe@exa*` + lfidClause,
+			},
+			emailTerm: true,
+		},
+		{
 			name:  "a name and an email address",
 			query: "joan jdoe@exa",
 			want: []string{
