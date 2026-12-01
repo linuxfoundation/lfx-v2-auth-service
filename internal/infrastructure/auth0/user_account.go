@@ -132,8 +132,8 @@ func (r *userAccountReader) withToken(ctx context.Context, user *model.User) err
 // query. Inside the quotes only the backslash and the quote need escaping, so
 // a value with signs, spaces or words that are query operators stays literal.
 //
-// It is not for a bare term: there "+", "-", ":", "(", ")" and the other
-// operators would pass through unescaped. escapeLucene is for that.
+// It is for exact values only: a "*" inside the quotes is literal, so use
+// escapeLucene when a prefix match is wanted.
 func quoteLuceneValue(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }

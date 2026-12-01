@@ -498,8 +498,9 @@ const luceneSpecialChars = `+-&|!(){}[]^"~*?:\/`
 //
 // It is for a bare, unquoted term: use it when the value goes straight into
 // the query, including before a trailing "*", which is appended outside the
-// escaper. Do not use it for a value inside quotes: quoteLuceneValue is for
-// that, since inside quotes only the backslash and the quote are special.
+// escaper so that a prefix match is possible. Do not use it for a value that
+// goes inside quotes: quoteLuceneValue is for that. It escapes only the
+// backslash and the quote, and returns the value already wrapped in quotes.
 func escapeLucene(term string) string {
 	var b strings.Builder
 	for _, r := range term {
