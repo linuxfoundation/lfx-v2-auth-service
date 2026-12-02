@@ -130,6 +130,15 @@ func TestUserReaderWriter_MetadataLookup(t *testing.T) {
 			expectedPrimaryEmail: "",
 			expectError:          false, // Should fall back to username lookup
 		},
+		{
+			name:                 "username with two dots is not treated as a JWT",
+			input:                "first.middle.last",
+			expectedSub:          "",
+			expectedUserID:       "",
+			expectedUsername:     "first.middle.last",
+			expectedPrimaryEmail: "",
+			expectError:          false,
+		},
 		// Regular test cases
 		{
 			name:                 "canonical lookup with pipe separator - auth0 format",
