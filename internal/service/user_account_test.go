@@ -1,0 +1,825 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/api"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/converters"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
+)
+
+const (
+	replyInvalidRequest    = `{"success":false,"error":"invalid request"}`
+	replyUserNotFound      = `{"success":false,"error":"user not found"}`
+	replyReadUnavailable   = `{"success":false,"error":"user account read is unavailable"}`
+	replySearchUnavailable = `{"success":false,"error":"user account search is unavailable"}`
+)
+
+// newAccountHandler builds the handler as the service does, typed so a test
+// can reach its limiter and its timeout.
+func newAccountHandler(t *testing.T, opts ...MessageHandlerOrchestratorOption) *messageHandlerOrchestrator {
+	t.Helper()
+	handler, ok := NewMessageHandlerOrchestrator(opts...).(*messageHandlerOrchestrator)
+	require.True(t, ok)
+	return handler
+}
+
+func readUserAccount(t *testing.T, handler *messageHandlerOrchestrator, body string) string {
+	t.Helper()
+	reply, err := handler.GetUserAccount(context.Background(), &mockTransportMessenger{data: []byte(body)})
+	require.NoError(t, err)
+	return string(reply)
+}
+
+func searchUserAccounts(t *testing.T, handler *messageHandlerOrchestrator, body string) string {
+	t.Helper()
+	reply, err := handler.SearchUserAccounts(context.Background(), &mockTransportMessenger{data: []byte(body)})
+	require.NoError(t, err)
+	return string(reply)
+}
+
+// accountReader returns a reader whose GetUser returns user and whose other
+// methods fail the test.
+func accountReader(t *testing.T, user *model.User) *mockUserServiceReader {
+	t.Helper()
+	return &mockUserServiceReader{
+		getUserFunc: func(context.Context, *model.User) (*model.User, error) {
+			return user, nil
+		},
+		searchUserFunc: func(context.Context, *model.User, string) (*model.User, error) {
+			t.Error("SearchUser must not be called")
+			return nil, fmt.Errorf("unexpected SearchUser call")
+		},
+		metadataLookupFunc: func(context.Context, string) (*model.User, error) {
+			t.Error("MetadataLookup must not be called")
+			return nil, fmt.Errorf("unexpected MetadataLookup call")
+		},
+	}
+}
+
+// databaseLoginUser is an account whose primary login is the LF database
+// login, with a linked GitHub login and a linked, unverified email.
+func databaseLoginUser(blocked bool) *model.User {
+	return &model.User{
+		UserID:               "auth0|jdoe",
+		Username:             "jdoe",
+		PrimaryEmail:         "jdoe@example.test",
+		PrimaryEmailVerified: true,
+		Blocked:              &blocked,
+		UserMetadata:         &model.UserMetadata{Name: converters.StringPtr("Jo Doe")},
+		Identities: []model.Identity{
+			{Provider: "auth0", IdentityID: "jdoe", Connection: "Username-Password-Authentication"},
+			{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true, Nickname: "jdoe-gh", Name: "J Doe"},
+			{Provider: "email", IdentityID: "abc", Connection: "email", Email: "j.doe@example.test", EmailVerified: false},
+		},
+	}
+}
+
+func accountData(t *testing.T, reply string) api.UserAccount {
+	t.Helper()
+	var response api.UserAccountReadResponse
+	require.NoError(t, json.Unmarshal([]byte(reply), &response))
+	require.True(t, response.Success, "reply: %s", reply)
+	require.NotNil(t, response.Data, "reply: %s", reply)
+	return *response.Data
+}
+
+func TestGetUserAccount_ByUserID_PrimaryDatabaseLogin(t *testing.T) {
+	reader := accountReader(t, nil)
+	reader.getUserFunc = func(_ context.Context, user *model.User) (*model.User, error) {
+		require.Equal(t, "auth0|jdoe", user.UserID)
+		// The Authelia adapter reads by Sub.
+		require.Equal(t, "auth0|jdoe", user.Sub)
+		return databaseLoginUser(false), nil
+	}
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+	reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
+
+	require.JSONEq(t, `{"success":true,"data":{"username":"jdoe","name":"Jo Doe","blocked":false,`+
+		`"emails":[{"email":"jdoe@example.test","primary":true,"verified":true},`+
+		`{"email":"j.doe@example.test","primary":false,"verified":false}],`+
+		`"logins":[{"provider":"github","handle":"jdoe-gh"}]}}`, reply)
+	for _, absent := range []string{"J Doe", "4242", "auth0|jdoe", "connection", "is_social"} {
+		require.NotContains(t, reply, absent)
+	}
+}
+
+func TestGetUserAccount_ByUsername_SearchesThenReadsCurrentRecord(t *testing.T) {
+	var calls []string
+	reader := accountReader(t, nil)
+	reader.searchUserFunc = func(_ context.Context, user *model.User, criteria string) (*model.User, error) {
+		calls = append(calls, "search")
+		require.Equal(t, "jdoe", user.Username)
+		require.Equal(t, constants.CriteriaTypeUsername, criteria)
+		// The stale snapshot: not blocked.
+		notBlocked := false
+		return &model.User{UserID: "auth0|jdoe", Blocked: &notBlocked}, nil
+	}
+	reader.getUserFunc = func(_ context.Context, user *model.User) (*model.User, error) {
+		calls = append(calls, "get")
+		require.Equal(t, "auth0|jdoe", user.UserID)
+		return databaseLoginUser(true), nil
+	}
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+	account := accountData(t, readUserAccount(t, handler, `{"username":"jdoe"}`))
+
+	require.NotNil(t, account.Blocked)
+	require.True(t, *account.Blocked)
+	require.Equal(t, []string{"search", "get"}, calls)
+}
+
+func TestGetUserAccount_TwoDotInputsAreNeverTokens(t *testing.T) {
+	// A username is read as what it is, whatever it holds: two dots, the signs
+	// and words of a search query, or the spaces of a username issued long ago.
+	usernames := []string{
+		"first.middle.last",
+		"a b",
+		`x" OR identities.connection:email`,
+		"a:b",
+		"a*",
+		"-alice",
+		"AND",
+		"josé@example",
+	}
+	for _, username := range usernames {
+		t.Run("username "+username, func(t *testing.T) {
+			var searched string
+			record := &model.User{UserID: "auth0|x", Username: username}
+			reader := accountReader(t, record)
+			reader.searchUserFunc = func(_ context.Context, user *model.User, _ string) (*model.User, error) {
+				searched = user.Username
+				return record, nil
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+			body, err := json.Marshal(api.UserAccountReadRequest{Username: username})
+			require.NoError(t, err)
+			accountData(t, readUserAccount(t, handler, string(body)))
+			require.Equal(t, username, searched)
+		})
+	}
+
+	t.Run("user id", func(t *testing.T) {
+		var read string
+		reader := accountReader(t, nil)
+		reader.getUserFunc = func(_ context.Context, user *model.User) (*model.User, error) {
+			read = user.UserID
+			return &model.User{UserID: "auth0|first.middle.last"}, nil
+		}
+		handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+		accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|first.middle.last"}`))
+		require.Equal(t, "auth0|first.middle.last", read)
+	})
+}
+
+func TestGetUserAccount_PrimarySocialLoginTakesRootProfile(t *testing.T) {
+	blocked := false
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, &model.User{
+		UserID:               "github|4242",
+		Username:             "",
+		Nickname:             "jdoe-gh",
+		PrimaryEmail:         "jdoe@example.test",
+		PrimaryEmailVerified: false,
+		Blocked:              &blocked,
+		Identities: []model.Identity{
+			{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true},
+			{Provider: "auth0", IdentityID: "jdoe", Connection: "Username-Password-Authentication", Email: "other@example.test", EmailVerified: true},
+		},
+	})))
+
+	reply := readUserAccount(t, handler, `{"user_id":"github|4242"}`)
+
+	// The linked database login gives the username; its own email is not listed.
+	require.JSONEq(t, `{"success":true,"data":{"username":"jdoe","blocked":false,`+
+		`"emails":[{"email":"jdoe@example.test","primary":true,"verified":false}],`+
+		`"logins":[{"provider":"github","handle":"jdoe-gh"}]}}`, reply)
+}
+
+func TestGetUserAccount_BlockedOmittedWhenBackendHasNone(t *testing.T) {
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, &model.User{UserID: "sub-1"})))
+
+	reply := readUserAccount(t, handler, `{"user_id":"sub-1"}`)
+
+	require.NotContains(t, reply, `"blocked"`)
+	require.Contains(t, reply, `"emails":[]`)
+	require.Contains(t, reply, `"logins":[]`)
+}
+
+func TestGetUserAccount_NotFound(t *testing.T) {
+	found := func(context.Context, *model.User, string) (*model.User, error) {
+		return &model.User{UserID: "auth0|jdoe"}, nil
+	}
+	missing := func(context.Context, *model.User) (*model.User, error) {
+		return nil, errors.NewNotFound("The user does not exist.")
+	}
+
+	tests := []struct {
+		name   string
+		body   string
+		search func(context.Context, *model.User, string) (*model.User, error)
+		get    func(context.Context, *model.User) (*model.User, error)
+	}{
+		{
+			name: "by username, the search finds no account",
+			body: `{"username":"jdoe"}`,
+			search: func(context.Context, *model.User, string) (*model.User, error) {
+				return nil, errors.NewNotFound("user not found")
+			},
+		},
+		{name: "by username, the read finds no account", body: `{"username":"jdoe"}`, search: found, get: missing},
+		{
+			// The login was unlinked between the search and the read.
+			name:   "by username, the record that is read no longer holds the username",
+			body:   `{"username":"jdoe"}`,
+			search: found,
+			get: func(context.Context, *model.User) (*model.User, error) {
+				return &model.User{
+					UserID:       "github|4242",
+					PrimaryEmail: "other@example.test",
+					Identities:   []model.Identity{{Provider: "github", IdentityID: "4242", Connection: "github"}},
+				}, nil
+			},
+		},
+		{name: "by user id", body: `{"user_id":"auth0|jdoe"}`, get: missing},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := accountReader(t, nil)
+			if tt.search != nil {
+				reader.searchUserFunc = tt.search
+			}
+			if tt.get != nil {
+				reader.getUserFunc = tt.get
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+			require.Equal(t, replyUserNotFound, readUserAccount(t, handler, tt.body))
+		})
+	}
+}
+
+func TestGetUserAccount_Unavailable(t *testing.T) {
+	tests := []struct {
+		name      string
+		searchErr error
+		getErr    error
+		noReader  bool
+	}{
+		{name: "search throttled", searchErr: errors.NewUnexpected("failed to search user", fmt.Errorf("upstream returned status 429"))},
+		{name: "read throttled", getErr: errors.NewUnexpected("Too Many Requests")},
+		{name: "read refuses the id", getErr: errors.NewValidation("bad id auth0|jdoe")},
+		{name: "read forbidden", getErr: errors.NewForbidden("x")},
+		{name: "deadline passed", getErr: context.DeadlineExceeded},
+		{name: "no reader", noReader: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []MessageHandlerOrchestratorOption
+			if !tt.noReader {
+				reader := accountReader(t, nil)
+				reader.searchUserFunc = func(context.Context, *model.User, string) (*model.User, error) {
+					return &model.User{UserID: "auth0|jdoe"}, tt.searchErr
+				}
+				reader.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+					return nil, tt.getErr
+				}
+				opts = append(opts, WithUserReaderForMessageHandler(reader))
+			}
+			handler := newAccountHandler(t, opts...)
+
+			reply := readUserAccount(t, handler, `{"username":"jdoe"}`)
+
+			require.Equal(t, replyReadUnavailable, reply)
+			for _, absent := range []string{"429", "jdoe", "Too Many"} {
+				require.NotContains(t, reply, absent)
+			}
+		})
+	}
+}
+
+func TestGetUserAccount_InvalidRequest(t *testing.T) {
+	bodies := []string{
+		``,
+		`not json`,
+		`{}`,
+		`{"user_id":"auth0|jdoe","username":"jdoe"}`,
+		`{"username":"   "}`,
+		`{"username":"a\tb"}`,
+		`{"username":"a\u0000b"}`,
+		`{"username":"` + strings.Repeat("a", 129) + `"}`,
+		`{"user_id":"auth0|j doe"}`,
+		`{"user_id":"` + strings.Repeat("a", 256) + `"}`,
+		`{"user":{"auth_token":"auth0|jdoe"}}`,
+		`{"user_id":"auth0|j\u0000doe"}`,
+		`{"user_id":"."}`,
+		`{"user_id":".."}`,
+		`{"user_id":"by-private-marker"}`,
+		// A key that is present counts as a field that is set.
+		`{"user_id":"","username":"jdoe"}`,
+		`{"user_id":"auth0|jdoe","username":""}`,
+		`{"user_id":null,"username":"jdoe"}`,
+		`{"username":null}`,
+		`{"username":42}`,
+		// A byte that is not UTF-8: the decoder would repair it into a valid ID.
+		"{\"user_id\":\"auth0|j\xffdoe\"}",
+	}
+
+	for _, body := range bodies {
+		t.Run(body, func(t *testing.T) {
+			reader := accountReader(t, nil)
+			reader.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+				t.Error("GetUser must not be called")
+				return nil, fmt.Errorf("unexpected GetUser call")
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+			require.Equal(t, replyInvalidRequest, readUserAccount(t, handler, body))
+			require.True(t, handler.userAccountLimiter.full.IsZero(), "an invalid request must take no token")
+		})
+	}
+}
+
+func TestGetUserAccount_LogsNoIdentifier(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	record := &model.User{
+		UserID:       "auth0|jdoe.unique-marker",
+		PrimaryEmail: "mail-marker@example.test",
+		Identities: []model.Identity{
+			{Provider: "auth0", IdentityID: "jdoe.unique-marker", Connection: "Username-Password-Authentication"},
+			{Provider: "github", IdentityID: "4242", Connection: "github", Nickname: "handle-marker"},
+		},
+	}
+	reader := accountReader(t, record)
+	reader.searchUserFunc = func(context.Context, *model.User, string) (*model.User, error) {
+		return &model.User{UserID: record.UserID}, nil
+	}
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+	found := readUserAccount(t, handler, `{"username":"jdoe.unique-marker"}`)
+	require.Contains(t, found, "handle-marker")
+
+	reader.searchUserFunc = func(context.Context, *model.User, string) (*model.User, error) {
+		return nil, errors.NewUnexpected("failed to search user", fmt.Errorf("upstream returned status 503"))
+	}
+	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"username":"jdoe.unique-marker"}`))
+
+	got := logs.String()
+	for _, absent := range []string{"jdoe.unique-marker", "handle-marker", "mail-marker"} {
+		require.NotContains(t, got, absent)
+	}
+	require.Contains(t, got, `"level":"INFO","msg":"user account read","by":"username","outcome":"found","identities":2`)
+	// A provider failure is a fault; its error value is logged, as the adapter gave it.
+	require.Contains(t, got, `"level":"ERROR","msg":"user account read","by":"username","outcome":"unavailable","error":"failed to search user: upstream returned status 503"`)
+}
+
+func TestGetUserAccount_BoundsTheProviderCalls(t *testing.T) {
+	called := false
+	reader := accountReader(t, nil)
+	reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
+		called = true
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.InDelta(t, float64(10*time.Second), float64(time.Until(deadline)), float64(2*time.Second))
+		return &model.User{UserID: "auth0|jdoe"}, nil
+	}
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+	accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+	require.True(t, called)
+}
+
+// The deadline is the handler's own: with an identity provider that never
+// answers, both subjects reply unavailable when it passes, and the wait for a
+// token counts towards it.
+func TestUserAccountLookup_ProviderNeverAnswers(t *testing.T) {
+	var deadlines []time.Time
+	reader := accountReader(t, nil)
+	reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
+		deadline, _ := ctx.Deadline()
+		deadlines = append(deadlines, deadline)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	handler := newAccountHandler(t,
+		WithUserReaderForMessageHandler(reader),
+		WithUserAccountSearcherForMessageHandler(&mockAccountSearcher{block: true}),
+	)
+	handler.userAccountTimeout = 40 * time.Millisecond
+
+	start := time.Now()
+	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+	require.Equal(t, replySearchUnavailable, searchUserAccounts(t, handler, `{"query":"jo doe"}`))
+
+	// A request that first waits for a token has that much less for the provider.
+	handler.userAccountLimiter.full = time.Now().Add(userAccountRateBurst * time.Second)
+	handler.userAccountLimiter.sleep = func(ctx context.Context, _ time.Duration) bool {
+		return sleepContext(ctx, 20*time.Millisecond)
+	}
+	waited := time.Now()
+	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+
+	require.Len(t, deadlines, 2)
+	require.WithinDuration(t, waited.Add(40*time.Millisecond), deadlines[1], 15*time.Millisecond)
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+// A backend can serve the account read through a reader of its own, which then
+// takes the place of the shared one.
+func TestGetUserAccount_UsesTheAccountReader(t *testing.T) {
+	shared := accountReader(t, nil)
+	shared.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+		t.Error("the shared reader must not be called")
+		return nil, fmt.Errorf("unexpected GetUser call")
+	}
+	handler := newAccountHandler(t,
+		WithUserReaderForMessageHandler(shared),
+		WithUserAccountReaderForMessageHandler(accountReader(t, &model.User{UserID: "auth0|jdoe", Username: "jdoe"})),
+	)
+
+	require.Equal(t, "jdoe", accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)).Username)
+}
+
+func TestGetUserAccount_Fields(t *testing.T) {
+	lfLogin := model.Identity{Provider: "auth0", IdentityID: "jdoe", Connection: "Username-Password-Authentication"}
+	githubLogin := model.Identity{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true, Nickname: "jdoe-gh", Name: "Login Name"}
+
+	tests := []struct {
+		name string
+		user *model.User
+		// want is the reply's data, compared as JSON.
+		want   string
+		absent []string
+	}{
+		{
+			name: "a GitHub login and a Google login",
+			user: &model.User{UserID: "auth0|jdoe", Identities: []model.Identity{
+				lfLogin,
+				githubLogin,
+				{Provider: "google-oauth2", IdentityID: "g-1", Connection: "google-oauth2", IsSocial: true, Nickname: "jdoe.google", Email: "google@example.test", EmailVerified: true},
+			}},
+			want:   `{"username":"jdoe","emails":[],"logins":[{"provider":"github","handle":"jdoe-gh"},{"provider":"google-oauth2"}]}`,
+			absent: []string{"jdoe.google", "google@example.test"},
+		},
+		{
+			name: "a linked GitHub login with no nickname has no handle",
+			user: &model.User{UserID: "auth0|jdoe", Nickname: "root-nickname", Identities: []model.Identity{
+				lfLogin,
+				{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true},
+			}},
+			want:   `{"username":"jdoe","emails":[],"logins":[{"provider":"github"}]}`,
+			absent: []string{"root-nickname"},
+		},
+		{
+			name: "a generic OAuth2 login is named by its connection",
+			user: &model.User{UserID: "auth0|jdoe", Identities: []model.Identity{
+				lfLogin,
+				{Provider: "oauth2", IdentityID: "gitlab|77", Connection: "gitlab", IsSocial: true, Nickname: "jdoe-gl"},
+			}},
+			want:   `{"username":"jdoe","emails":[],"logins":[{"provider":"gitlab"}]}`,
+			absent: []string{"jdoe-gl", "oauth2"},
+		},
+		{
+			name: "the name is the profile's, not a login's",
+			user: &model.User{
+				UserID:       "github|4242",
+				UserMetadata: &model.UserMetadata{Name: converters.StringPtr("Jo Doe")},
+				Identities:   []model.Identity{{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true, Name: "Login Name"}, lfLogin},
+			},
+			want:   `{"username":"jdoe","name":"Jo Doe","emails":[],"logins":[{"provider":"github"}]}`,
+			absent: []string{"Login Name"},
+		},
+		{
+			name: "primary also linked: record unverified, linked email verified",
+			user: &model.User{UserID: "auth0|jdoe", PrimaryEmail: "jdoe@example.test", Identities: []model.Identity{
+				lfLogin,
+				{Provider: "email", IdentityID: "a", Connection: "email", Email: "JDoe@Example.test", EmailVerified: true},
+			}},
+			want: `{"username":"jdoe","emails":[{"email":"jdoe@example.test","primary":true,"verified":true}],"logins":[]}`,
+		},
+		{
+			name: "primary also linked: record verified, linked email unverified",
+			user: &model.User{UserID: "auth0|jdoe", PrimaryEmail: "jdoe@example.test", PrimaryEmailVerified: true, Identities: []model.Identity{
+				lfLogin,
+				{Provider: "email", IdentityID: "a", Connection: "email", Email: "JDoe@Example.test"},
+			}},
+			want: `{"username":"jdoe","emails":[{"email":"jdoe@example.test","primary":true,"verified":true}],"logins":[]}`,
+		},
+		{
+			name: "primary also linked: neither verified",
+			user: &model.User{UserID: "auth0|jdoe", PrimaryEmail: "jdoe@example.test", Identities: []model.Identity{
+				lfLogin,
+				{Provider: "email", IdentityID: "a", Connection: "email", Email: "JDoe@Example.test"},
+				{Provider: "email", IdentityID: "b", Connection: "email", Email: "other@example.test", EmailVerified: true},
+			}},
+			want: `{"username":"jdoe","emails":[{"email":"jdoe@example.test","primary":true,"verified":false},` +
+				`{"email":"other@example.test","primary":false,"verified":true}],"logins":[]}`,
+		},
+		{
+			// On Auth0 such a record's own username is the social login's.
+			name: "a primary social login and no LF login has no username",
+			user: &model.User{UserID: "github|4242", Username: "social-handle", Identities: []model.Identity{
+				{Provider: "github", IdentityID: "4242", Connection: "github", IsSocial: true, Nickname: "jdoe-gh"},
+			}},
+			want:   `{"emails":[],"logins":[{"provider":"github","handle":"jdoe-gh"}]}`,
+			absent: []string{"social-handle"},
+		},
+		{
+			name: "a record with no LF identity keeps its own username",
+			user: &model.User{UserID: "sub-1", Username: "jdoe", Identities: []model.Identity{
+				{Provider: "github", IdentityID: "4242", IsSocial: true, Nickname: "jdoe-gh"},
+			}},
+			want: `{"username":"jdoe","emails":[],"logins":[{"provider":"github","handle":"jdoe-gh"}]}`,
+		},
+		{
+			name: "no primary email",
+			user: &model.User{UserID: "auth0|jdoe", Identities: []model.Identity{
+				lfLogin,
+				{Provider: "email", IdentityID: "a", Connection: "email", Email: "linked@example.test", EmailVerified: true},
+			}},
+			want: `{"username":"jdoe","emails":[{"email":"linked@example.test","primary":false,"verified":true}],"logins":[]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, tt.user)))
+
+			reply := readUserAccount(t, handler, `{"user_id":"`+tt.user.UserID+`"}`)
+
+			require.JSONEq(t, `{"success":true,"data":`+tt.want+`}`, reply)
+			for _, absent := range tt.absent {
+				require.NotContains(t, reply, absent)
+			}
+			// At most one email is the primary, and it is the first.
+			for i, email := range accountData(t, reply).Emails {
+				require.Equal(t, i == 0 && tt.user.PrimaryEmail != "", email.Primary)
+			}
+		})
+	}
+}
+
+// The addresses of the account read are those of user_emails.read for the same
+// record, and no other.
+func TestGetUserAccount_EmailsMatchUserEmailsRead(t *testing.T) {
+	reader := &mockUserServiceReader{
+		getUserFunc: func(context.Context, *model.User) (*model.User, error) {
+			return &model.User{
+				UserID:               "auth0|jdoe",
+				PrimaryEmail:         "jdoe@example.test",
+				PrimaryEmailVerified: true,
+				AlternateEmails:      []model.Email{{Email: "alternate-field@example.test", Verified: true}},
+				Identities: []model.Identity{
+					{Provider: "auth0", IdentityID: "jdoe", Connection: "Username-Password-Authentication", Email: "database@example.test", EmailVerified: true},
+					{Provider: "email", IdentityID: "a", Connection: "email", Email: "JDoe@Example.test", EmailVerified: true},
+					{Provider: "email", IdentityID: "b", Connection: "email", Email: "linked@example.test", EmailVerified: true},
+					{Provider: "email", IdentityID: "c", Connection: "email", Email: "unverified@example.test"},
+					{Provider: "github", IdentityID: "4242", Connection: "github", Email: "github@example.test", EmailVerified: true},
+				},
+			}, nil
+		},
+	}
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+	emailsReply, err := handler.GetUserEmails(context.Background(),
+		&mockTransportMessenger{data: []byte(`{"user":{"auth_token":"auth0|jdoe"}}`)})
+	require.NoError(t, err)
+	var userEmails struct {
+		Data struct {
+			PrimaryEmail    string        `json:"primary_email"`
+			AlternateEmails []model.Email `json:"alternate_emails"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(emailsReply, &userEmails))
+
+	// Addresses are compared without case, as the service compares them.
+	fromUserEmails := map[string]bool{strings.ToLower(userEmails.Data.PrimaryEmail): true}
+	for _, alternate := range userEmails.Data.AlternateEmails {
+		fromUserEmails[strings.ToLower(alternate.Email)] = true
+	}
+	fromAccount := map[string]bool{}
+	for _, email := range accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)).Emails {
+		fromAccount[strings.ToLower(email.Email)] = true
+	}
+
+	require.Len(t, fromAccount, 3)
+	require.Equal(t, fromUserEmails, fromAccount)
+}
+
+// mockAccountSearcher is a mock implementation of port.UserAccountSearcher.
+type mockAccountSearcher struct {
+	matches     []model.UserAccountMatch
+	err         error
+	validateErr error
+	// block makes SearchAccounts wait for its context to end.
+	block bool
+
+	calls int
+	query string
+	limit int
+}
+
+func (m *mockAccountSearcher) ValidateAccountQuery(string) error {
+	return m.validateErr
+}
+
+func (m *mockAccountSearcher) SearchAccounts(ctx context.Context, query string, limit int) ([]model.UserAccountMatch, error) {
+	m.calls++
+	m.query, m.limit = query, limit
+	if m.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return m.matches, m.err
+}
+
+func TestSearchUserAccounts(t *testing.T) {
+	tooFewCharacters := errors.NewValidation("query needs at least one term of 3 or more characters")
+
+	tests := []struct {
+		name        string
+		searcher    *mockAccountSearcher
+		withoutImpl bool
+		payload     string
+		wantReply   string
+		wantCalls   int
+		wantQuery   string
+		wantLimit   int
+	}{
+		{
+			name: "returns usernames and names only",
+			searcher: &mockAccountSearcher{matches: []model.UserAccountMatch{
+				{Username: "jdoe", Name: "Jo Doe"},
+				{Username: "jroe", Name: "Jo Roe"},
+			}},
+			payload:   `{"query":" jo doe "}`,
+			wantReply: `{"success":true,"users":[{"username":"jdoe","name":"Jo Doe"},{"username":"jroe","name":"Jo Roe"}]}`,
+			wantCalls: 1,
+			wantQuery: "jo doe",
+		},
+		{
+			name:      "no match is an empty list, not null",
+			searcher:  &mockAccountSearcher{},
+			payload:   `{"query":"nobody"}`,
+			wantReply: `{"success":true,"users":[]}`,
+			wantCalls: 1,
+			wantQuery: "nobody",
+		},
+		{
+			name:      "forwards the limit",
+			searcher:  &mockAccountSearcher{},
+			payload:   `{"query":"jdoe","limit":50}`,
+			wantReply: `{"success":true,"users":[]}`,
+			wantCalls: 1,
+			wantQuery: "jdoe",
+			wantLimit: 50,
+		},
+		{
+			name: "a name that holds an address is omitted",
+			searcher: &mockAccountSearcher{matches: []model.UserAccountMatch{
+				{Username: "jdoe", Name: "jdoe@example.test"},
+			}},
+			payload:   `{"query":"jdoe"}`,
+			wantReply: `{"success":true,"users":[{"username":"jdoe"}]}`,
+			wantCalls: 1,
+			wantQuery: "jdoe",
+		},
+		{
+			name:      "an email address is searched, and is in no reply",
+			searcher:  &mockAccountSearcher{matches: []model.UserAccountMatch{{Username: "jdoe", Name: "Jo Doe"}}},
+			payload:   `{"query":"jdoe@example.test"}`,
+			wantReply: `{"success":true,"users":[{"username":"jdoe","name":"Jo Doe"}]}`,
+			wantCalls: 1,
+			wantQuery: "jdoe@example.test",
+		},
+		{name: "a query the searcher refuses", searcher: &mockAccountSearcher{validateErr: tooFewCharacters}, payload: `{"query":"jo"}`, wantReply: replyInvalidRequest},
+		{name: "invalid JSON", searcher: &mockAccountSearcher{}, payload: `{`, wantReply: replyInvalidRequest},
+		{name: "invalid UTF-8", searcher: &mockAccountSearcher{}, payload: "{\"query\":\"jo\xffdoe\"}", wantReply: replyInvalidRequest},
+		{name: "missing query", searcher: &mockAccountSearcher{}, payload: `{}`, wantReply: replyInvalidRequest},
+		{name: "blank query", searcher: &mockAccountSearcher{}, payload: `{"query":"  "}`, wantReply: replyInvalidRequest},
+		{name: "query too long", searcher: &mockAccountSearcher{}, payload: `{"query":"` + strings.Repeat("a", 201) + `"}`, wantReply: replyInvalidRequest},
+		{
+			name:      "searcher failures reply the fixed text",
+			searcher:  &mockAccountSearcher{err: errors.NewUnexpected("upstream returned status 429 for jo doe")},
+			payload:   `{"query":"jo doe"}`,
+			wantReply: replySearchUnavailable,
+			wantCalls: 1,
+			wantQuery: "jo doe",
+		},
+		{
+			name:        "unavailable when no searcher is wired",
+			searcher:    &mockAccountSearcher{},
+			withoutImpl: true,
+			payload:     `{"query":"jo doe"}`,
+			wantReply:   replySearchUnavailable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []MessageHandlerOrchestratorOption
+			if !tt.withoutImpl {
+				opts = append(opts, WithUserAccountSearcherForMessageHandler(tt.searcher))
+			}
+			handler := newAccountHandler(t, opts...)
+
+			require.Equal(t, tt.wantReply, searchUserAccounts(t, handler, tt.payload))
+			require.Equal(t, tt.wantCalls, tt.searcher.calls)
+			require.Equal(t, tt.wantQuery, tt.searcher.query)
+			require.Equal(t, tt.wantLimit, tt.searcher.limit)
+		})
+	}
+}
+
+// The account read and the account search take from one token bucket.
+func TestUserAccountLookup_SharesOneTokenBucket(t *testing.T) {
+	reads := 0
+	reader := accountReader(t, nil)
+	reader.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+		reads++
+		return &model.User{UserID: "auth0|jdoe"}, nil
+	}
+	searcher := &mockAccountSearcher{}
+	handler := newAccountHandler(t,
+		WithUserReaderForMessageHandler(reader),
+		WithUserAccountSearcherForMessageHandler(searcher),
+	)
+
+	// The clock stands still, and a wait is recorded instead of slept, as if
+	// the waiting requests were all in flight at one instant.
+	clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var waits []time.Duration
+	handler.userAccountLimiter.now = func() time.Time { return clock }
+	handler.userAccountLimiter.sleep = func(_ context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return true
+	}
+
+	read := func() string { return readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`) }
+	search := func() string { return searchUserAccounts(t, handler, `{"query":"jo doe"}`) }
+
+	// Five requests pass at once, on either subject.
+	for _, reply := range []string{read(), search(), read(), search(), read()} {
+		require.Contains(t, reply, `"success":true`)
+	}
+	require.Empty(t, waits)
+
+	// The next two wait for the tokens of the next two seconds.
+	require.Contains(t, search(), `"success":true`)
+	require.Contains(t, read(), `"success":true`)
+	require.Equal(t, []time.Duration{time.Second, 2 * time.Second}, waits)
+	require.Equal(t, 7, reads+searcher.calls)
+
+	// A request whose token cannot arrive within 2 s is refused at once and
+	// calls no provider.
+	require.Equal(t, replyReadUnavailable, read())
+	require.Equal(t, replySearchUnavailable, search())
+
+	// An invalid request takes no token and waits for none.
+	require.Equal(t, replyInvalidRequest, readUserAccount(t, handler, `{}`))
+	require.Equal(t, replyInvalidRequest, searchUserAccounts(t, handler, `{"query":"  "}`))
+	searcher.validateErr = errors.NewValidation("query needs at least one term of 3 or more characters")
+	require.Equal(t, replyInvalidRequest, search())
+	searcher.validateErr = nil
+
+	require.Len(t, waits, 2)
+	require.Equal(t, 7, reads+searcher.calls)
+
+	// Neither the refused nor the invalid requests took a token: a second
+	// later, the next request waits the same two seconds.
+	clock = clock.Add(time.Second)
+	require.Contains(t, read(), `"success":true`)
+	require.Equal(t, 2*time.Second, waits[2])
+
+	// After a quiet spell the bucket holds the burst again, and no more.
+	clock = clock.Add(time.Hour)
+	waits = nil
+	for range userAccountRateBurst {
+		require.Contains(t, read(), `"success":true`)
+	}
+	require.Empty(t, waits)
+	require.Contains(t, read(), `"success":true`)
+	require.Equal(t, []time.Duration{time.Second}, waits)
+}

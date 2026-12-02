@@ -17,6 +17,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/auth0"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/authelia"
@@ -446,6 +447,67 @@ func provisioningReplayWindow(ctx context.Context) time.Duration {
 	return window
 }
 
+// errUserAccountLookupUnavailable is what the account read fails with when the
+// account lookup could not be built.
+var errUserAccountLookupUnavailable = errors.New("the user account lookup could not be built")
+
+// unavailableUserAccountReader stands in for the account reader that could not
+// be built, so that the account read replies unavailable instead of falling
+// back to the shared reader, whose retries it must not use.
+type unavailableUserAccountReader struct{}
+
+func (unavailableUserAccountReader) GetUser(context.Context, *model.User) (*model.User, error) {
+	return nil, errUserAccountLookupUnavailable
+}
+
+func (unavailableUserAccountReader) SearchUser(context.Context, *model.User, string) (*model.User, error) {
+	return nil, errUserAccountLookupUnavailable
+}
+
+// userAccountLookupOptions wires the account lookup of the Auth0 backend. The
+// lookup is no condition of start-up: when it could not be built, its two
+// subjects reply unavailable and every other subject is served.
+func userAccountLookupOptions(ctx context.Context, reader port.UserAccountReader, searcher port.UserAccountSearcher, err error) []service.MessageHandlerOrchestratorOption {
+	if err != nil {
+		slog.WarnContext(ctx, "user account lookup unavailable", "error", err)
+		return []service.MessageHandlerOrchestratorOption{
+			service.WithUserAccountReaderForMessageHandler(unavailableUserAccountReader{}),
+		}
+	}
+	return []service.MessageHandlerOrchestratorOption{
+		service.WithUserAccountReaderForMessageHandler(reader),
+		service.WithUserAccountSearcherForMessageHandler(searcher),
+	}
+}
+
+// subjectSubscriptions returns every request/reply subject the service
+// subscribes to, with the function that receives its messages. It is a
+// function of its own so that a test can hold it against the subjects
+// HandleMessage routes: a subject missing from either one is never answered.
+func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[string]func(context.Context, port.TransportMessenger) {
+	return map[string]func(context.Context, port.TransportMessenger){
+		constants.UserMetadataUpdateSubject:           messageHandlerService.HandleMessage,
+		constants.UserEmailToUserSubject:              messageHandlerService.HandleMessage,
+		constants.UserEmailToSubSubject:               messageHandlerService.HandleMessage,
+		constants.UserUsernameToSubSubject:            messageHandlerService.HandleMessage,
+		constants.UserMetadataReadSubject:             messageHandlerService.HandleMessage,
+		constants.UserEmailReadSubject:                messageHandlerService.HandleMessage,
+		constants.UserEmailSetPrimarySubject:          messageHandlerService.HandleMessage,
+		constants.EmailLinkingSendVerificationSubject: messageHandlerService.HandleMessage,
+		constants.EmailLinkingVerifySubject:           messageHandlerService.HandleMessage,
+		constants.UserIdentityLinkSubject:             messageHandlerService.HandleMessage,
+		constants.UserIdentityUnlinkSubject:           messageHandlerService.HandleMessage,
+		constants.UserIdentityListSubject:             messageHandlerService.HandleMessage,
+		constants.UserAddAliasSubject:                 messageHandlerService.HandleMessage,
+		constants.PasswordUpdateSubject:               messageHandlerService.HandleMessage,
+		constants.PasswordResetLinkSubject:            messageHandlerService.HandleMessage,
+		constants.ImpersonationTokenExchangeSubject:   messageHandlerService.HandleMessage,
+		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
+		constants.UserAccountReadSubject:              messageHandlerService.HandleMessage,
+		constants.UserAccountSearchSubject:            messageHandlerService.HandleMessage,
+	}
+}
+
 // QueueSubscriptions starts all NATS subscriptions with the provided dependencies
 func QueueSubscriptions(ctx context.Context) error {
 	slog.DebugContext(ctx, "starting NATS subscriptions")
@@ -480,6 +542,11 @@ func QueueSubscriptions(ctx context.Context) error {
 			auth0Domain = fmt.Sprintf("%s.auth0.com", os.Getenv(constants.Auth0TenantEnvKey))
 		}
 
+		// Built apart from the impersonation flow: the account lookup
+		// authorizes no caller, so it does not need it.
+		userAccountReader, userAccountSearcher, errAccountLookup := auth0.NewUserAccountLookup(ctx, auth0Domain)
+		opts = append(opts, userAccountLookupOptions(ctx, userAccountReader, userAccountSearcher, errAccountLookup)...)
+
 		impersonationFlow, err := auth0.NewImpersonationFlow(ctx, auth0Domain)
 		if err != nil {
 			slog.WarnContext(ctx, "impersonation flow unavailable", "error", err)
@@ -506,25 +573,7 @@ func QueueSubscriptions(ctx context.Context) error {
 	}
 
 	// Start subscriptions for each subject
-	subjects := map[string]func(context.Context, port.TransportMessenger){
-		constants.UserMetadataUpdateSubject:           messageHandlerService.HandleMessage,
-		constants.UserEmailToUserSubject:              messageHandlerService.HandleMessage,
-		constants.UserEmailToSubSubject:               messageHandlerService.HandleMessage,
-		constants.UserUsernameToSubSubject:            messageHandlerService.HandleMessage,
-		constants.UserMetadataReadSubject:             messageHandlerService.HandleMessage,
-		constants.UserEmailReadSubject:                messageHandlerService.HandleMessage,
-		constants.UserEmailSetPrimarySubject:          messageHandlerService.HandleMessage,
-		constants.EmailLinkingSendVerificationSubject: messageHandlerService.HandleMessage,
-		constants.EmailLinkingVerifySubject:           messageHandlerService.HandleMessage,
-		constants.UserIdentityLinkSubject:             messageHandlerService.HandleMessage,
-		constants.UserIdentityUnlinkSubject:           messageHandlerService.HandleMessage,
-		constants.UserIdentityListSubject:             messageHandlerService.HandleMessage,
-		constants.UserAddAliasSubject:                 messageHandlerService.HandleMessage,
-		constants.PasswordUpdateSubject:               messageHandlerService.HandleMessage,
-		constants.PasswordResetLinkSubject:            messageHandlerService.HandleMessage,
-		constants.ImpersonationTokenExchangeSubject:   messageHandlerService.HandleMessage,
-		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
-	}
+	subjects := subjectSubscriptions(messageHandlerService)
 
 	for subject, handler := range subjects {
 		slog.DebugContext(ctx, "subscribing to NATS subject", "subject", subject)

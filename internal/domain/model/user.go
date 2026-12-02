@@ -42,6 +42,15 @@ type User struct {
 	// endpoint for Authelia), as opposed to a bare sub or username. It is
 	// internal-only and never serialized, so a caller cannot supply it.
 	PrincipalVerified bool `json:"-" yaml:"-"`
+	// Nickname is the identity provider's nickname for the record's primary
+	// login (Auth0's root nickname). It is internal-only and never serialized,
+	// so it cannot be supplied or altered by a caller.
+	Nickname string `json:"-" yaml:"-"`
+	// Blocked is the identity provider's administrator block on the account
+	// (Auth0's root blocked). It is nil when the provider has no such state. It
+	// is internal-only and never serialized, so it cannot be supplied or altered
+	// by a caller.
+	Blocked *bool `json:"-" yaml:"-"`
 }
 
 // UserMetadata represents the metadata of a user

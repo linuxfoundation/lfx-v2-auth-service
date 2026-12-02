@@ -32,6 +32,10 @@ type UserReaderHandler interface {
 	GetUserEmails(ctx context.Context, msg TransportMessenger) ([]byte, error)
 	ListIdentities(ctx context.Context, msg TransportMessenger) ([]byte, error)
 	SearchUsers(ctx context.Context, msg TransportMessenger) ([]byte, error)
+	// GetUserAccount and SearchUserAccounts serve trusted internal services:
+	// they verify no token, so the calling service authorizes the person.
+	GetUserAccount(ctx context.Context, msg TransportMessenger) ([]byte, error)
+	SearchUserAccounts(ctx context.Context, msg TransportMessenger) ([]byte, error)
 }
 
 // UserLookupHandler defines the behavior of the user lookup domain handlers
