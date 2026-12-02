@@ -6,6 +6,8 @@ package jwt
 import (
 	"context"
 	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -451,8 +453,16 @@ func (c *Claims) HasScope(scope string) bool {
 	return slices.Contains(scopes, scope)
 }
 
-// LooksLikeJWT checks if a string looks like a JWT token by attempting to parse it
-// without verification. Returns the cleaned token and true if the string can be parsed as a valid JWT structure.
+// LooksLikeJWT reports whether a string has the structure of a compact JWS
+// token, without verifying it. Returns the cleaned token (Bearer prefix
+// removed) and true when it does.
+//
+// Inputs that may be a token or a username are told apart by structure: three
+// dot-separated segments, non-empty header and payload, and a header that
+// base64url-decodes to a JSON object with a non-empty "alg". A username such as
+// "first.middle.last" has three segments too, but its first segment never
+// decodes to such a header, so it is not mistaken for a token. Whether a token
+// is valid is decided later, when it is verified.
 func LooksLikeJWT(tokenStr string) (string, bool) {
 	if strings.TrimSpace(tokenStr) == "" {
 		return "", false
@@ -465,12 +475,27 @@ func LooksLikeJWT(tokenStr string) (string, bool) {
 		cleanToken = strings.Join(parts[1:], " ")
 	}
 
-	// Try to parse the token without verification
-	_, err := jwt.Parse([]byte(cleanToken), jwt.WithVerify(false))
-	if err == jwt.ErrInvalidJWT() {
-		return cleanToken, false
+	return cleanToken, isCompactJWS(cleanToken)
+}
+
+// isCompactJWS checks the compact JWS shape: header.payload.signature, with a
+// JOSE header that is a JSON object naming its algorithm. The signature may be
+// empty, as in an unsecured JWT.
+func isCompactJWS(token string) bool {
+	segments := strings.Split(token, ".")
+	if len(segments) != 3 || segments[0] == "" || segments[1] == "" {
+		return false
 	}
-	return cleanToken, true
+	header, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(segments[0], "="))
+	if err != nil {
+		return false
+	}
+	var joseHeader map[string]any
+	if json.Unmarshal(header, &joseHeader) != nil {
+		return false
+	}
+	alg, ok := joseHeader["alg"].(string)
+	return ok && alg != ""
 }
 
 // LoadRSAPublicKeyFromJWK loads an RSA public key from JWK (JSON Web Key) format

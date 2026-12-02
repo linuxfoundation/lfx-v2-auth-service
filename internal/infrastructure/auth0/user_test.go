@@ -692,11 +692,12 @@ func TestUserReaderWriter_MetadataLookup(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name        string
-		input       string
-		expectError bool
-		errorMsg    string
-		expectedSub string
+		name             string
+		input            string
+		expectError      bool
+		errorMsg         string
+		expectedSub      string
+		expectedUsername string
 	}{
 		{
 			name:        "empty input",
@@ -715,9 +716,20 @@ func TestUserReaderWriter_MetadataLookup(t *testing.T) {
 			expectError: false, // Now handled as email lookup
 		},
 		{
-			name:        "username input",
-			input:       "testuser",
-			expectError: false, // Now handled as username lookup
+			name:             "username input",
+			input:            "testuser",
+			expectError:      false, // Now handled as username lookup
+			expectedUsername: "testuser",
+		},
+		{
+			name:             "username with two dots is not treated as a JWT",
+			input:            "first.middle.last",
+			expectedUsername: "first.middle.last",
+		},
+		{
+			name:             "username with one dot",
+			input:            "first.last",
+			expectedUsername: "first.last",
 		},
 		{
 			name:        "valid JWT token with read:current_user scope",
@@ -756,6 +768,12 @@ func TestUserReaderWriter_MetadataLookup(t *testing.T) {
 			if user == nil {
 				t.Errorf("MetadataLookup() returned nil user")
 				return
+			}
+
+			if tt.expectedUsername != "" {
+				assert.Equal(t, tt.expectedUsername, user.Username, "username search strategy")
+				assert.Empty(t, user.UserID)
+				assert.Empty(t, user.Token)
 			}
 
 			// Verify the user fields are set correctly for successful cases
