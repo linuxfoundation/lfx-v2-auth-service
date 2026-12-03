@@ -12,7 +12,9 @@ construction.**
 
 ## Delivery
 
-- Only the auth service publishes under `lfx-events.identity.>`.
+- Only the auth service publishes under `lfx-events.identity.>`. Once NATS
+  ACLs are in place, no other client is permitted to publish these subjects,
+  which is what lets consumers trust the events without re-checking them.
 - Events are published to the `identity_events` JetStream stream, which binds
   `lfx-events.identity.>` and is defined in this service's Helm chart
   (`nats.stream_identity_events`).
@@ -23,8 +25,11 @@ construction.**
   assigned once per event, so JetStream drops a duplicate publish within the
   stream's duplicate window. The header is the event's idempotency key.
 - Events for a user are published in the order the changes happened in the
-  identity provider. A change older than one already published for the
-  user is not published.
+  identity provider. The identity provider reports the user's full state
+  with each change, and events are derived by comparing that state with the
+  last state seen. If reports arrive out of order, the newer report already
+  produced the events for every change it includes, so the older report is
+  skipped and no change is lost.
 - A change is published once, whether it was made through an auth service
   RPC or directly in the identity provider.
 - Consumers are NACK `Consumer` resources defined in the consuming service's
@@ -61,8 +66,8 @@ Every event has the same envelope. Event-specific fields are in `data`.
 | `lfx-events.identity.email_removed` | `email` |
 | `lfx-events.identity.primary_email_changed` | `old_email`, `new_email` |
 | `lfx-events.identity.meeting_email_changed` | `old_email`, `new_email` |
-| `lfx-events.identity.identity_linked` | `provider`, `identity_id` |
-| `lfx-events.identity.identity_unlinked` | `provider`, `identity_id` |
+| `lfx-events.identity.identity_linked` | `provider`, `connection`, `identity_id` |
+| `lfx-events.identity.identity_unlinked` | `provider`, `connection`, `identity_id` |
 | `lfx-events.identity.profile_updated` | `changed_fields` |
 | `lfx-events.identity.user_merged` | `merged_user` |
 | `lfx-events.identity.user_deleted` | — |
@@ -74,9 +79,15 @@ Every event has the same envelope. Event-specific fields are in `data`.
     address never appears in any event.
   - In `meeting_email_changed`, `new_email` is an empty string when the
     meeting-invitation address is reset to the default.
-- `provider` (string): the identity provider connection, such as `github`
-  or `google-oauth2`.
+- `provider` (string): the identity's provider, such as `github`,
+  `google-oauth2`, `oauth2` or `samlp`.
+- `connection` (string): the connection the identity signs in through, such
+  as `github`, `gitlab` or an enterprise SAML connection. Generic OAuth2 and
+  enterprise identities share a `provider` and differ only by `connection`.
 - `identity_id` (string): the user's ID at that provider.
+- `provider` and `connection` have the same meaning as in the identity linking
+  API ([Identity Linking](../subjects/identity_linking.md)), and
+  `identity_id` is that API's identity `user_id`.
 - `changed_fields` (array of string): the profile fields that changed, such
   as `name` or `picture`. Values are not included; consumers read the
   current profile through the auth service.
