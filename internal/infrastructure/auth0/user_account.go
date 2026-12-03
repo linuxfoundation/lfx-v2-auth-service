@@ -23,11 +23,13 @@ import (
 )
 
 // userAccountReader reads users for the account read. It makes its requests
-// through the client of the user search, for the two
+// through a client configured as the client of the user search is, for the two
 // things that client does: it never retries, since the account read promises
 // at most three Management API calls a request and a retry would add calls
 // exactly when Auth0 is failing or throttling; and it records no span, since
-// the request URL holds the username or the user ID that is looked up.
+// the request URL holds the username or the user ID that is looked up. For the
+// same promise its client follows no redirect: a redirect is answered as a
+// failure of the request, not with one more request.
 type userAccountReader struct {
 	reader *userReaderWriter
 	tokens managementTokenSource
@@ -56,10 +58,13 @@ func NewUserAccountLookup(ctx context.Context, domain string) (port.UserAccountR
 // client's instrumentation (nil for the default); extra options exist for
 // tests.
 func newUserAccountReader(domain string, tokens managementTokenSource, base http.RoundTripper, extra ...otelhttp.Option) *userAccountReader {
+	clientConfig := userSearchHTTPConfig(base, extra...)
+	clientConfig.NoRedirects = true
+
 	return &userAccountReader{
 		reader: &userReaderWriter{
 			config:        Config{Domain: domain},
-			httpClient:    newUserSearchHTTPClient(base, extra...),
+			httpClient:    httpclient.NewClient(clientConfig),
 			errorResponse: NewErrorResponse(),
 		},
 		tokens: tokens,

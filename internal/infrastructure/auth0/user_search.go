@@ -122,14 +122,20 @@ func NewUserSearcher(ctx context.Context, domain string, flow port.Impersonator)
 // out of traces entirely. base is the transport under the instrumentation
 // (nil for the default); extra options exist for tests.
 func newUserSearchHTTPClient(base http.RoundTripper, extra ...otelhttp.Option) *httpclient.Client {
+	return httpclient.NewClient(userSearchHTTPConfig(base, extra...))
+}
+
+// userSearchHTTPConfig is the configuration of the user search's client: no
+// retry, and no span for any request.
+func userSearchHTTPConfig(base http.RoundTripper, extra ...otelhttp.Option) httpclient.Config {
 	options := append([]otelhttp.Option{
 		otelhttp.WithFilter(func(*http.Request) bool { return false }),
 	}, extra...)
-	return httpclient.NewClient(httpclient.Config{
+	return httpclient.Config{
 		Timeout:     userSearchTimeout,
 		Transport:   base,
 		OTelOptions: options,
-	})
+	}
 }
 
 // SearchUsers authorizes subjectToken as an impersonator, then returns users

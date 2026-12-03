@@ -48,6 +48,8 @@ type scriptedAPI struct {
 type scriptedAnswer struct {
 	status int
 	body   string
+	// location, when set, is the Location header of a redirect.
+	location string
 }
 
 func (s *scriptedAPI) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -62,9 +64,13 @@ func (s *scriptedAPI) RoundTrip(req *http.Request) (*http.Response, error) {
 			s.scripts[req.URL.Path] = script[1:]
 		}
 	}
+	header := http.Header{"Content-Type": {"application/json"}}
+	if answer.location != "" {
+		header.Set("Location", answer.location)
+	}
 	return &http.Response{
 		StatusCode: answer.status,
-		Header:     http.Header{"Content-Type": {"application/json"}},
+		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(answer.body)),
 		Request:    req,
 	}, nil
@@ -72,8 +78,8 @@ func (s *scriptedAPI) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // The account read promises at most three Management API calls a request: a
 // search for a username, the read of the record, and the read of its sign-in
-// blocks. Its reader sends each of them once, whatever Auth0 answers, and asks
-// for the blocks only of an account it has read.
+// blocks. Its reader sends each of them once, whatever Auth0 answers, a
+// redirect included, and asks for the blocks only of an account it has read.
 func TestUserAccountReader_NeverRetries(t *testing.T) {
 	const (
 		searchPath  = "/api/v2/users"
@@ -87,6 +93,9 @@ func TestUserAccountReader_NeverRetries(t *testing.T) {
 	ok := scriptedAnswer{status: http.StatusOK, body: record}
 	okList := scriptedAnswer{status: http.StatusOK, body: "[" + record + "]"}
 	none := scriptedAnswer{status: http.StatusOK, body: `{"blocked_for":[]}`}
+	// A redirect to a path that would answer, and one to the path itself.
+	const elsewhere = "/api/v2/elsewhere"
+	redirected := scriptedAnswer{status: http.StatusFound, location: elsewhere}
 	throttled := scriptedAnswer{status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests"}`}
 	failing := scriptedAnswer{status: http.StatusServiceUnavailable, body: `{"message":"unavailable"}`}
 
@@ -173,6 +182,35 @@ func TestUserAccountReader_NeverRetries(t *testing.T) {
 			scripts:      map[string][]scriptedAnswer{searchPath: {okList}, readPath: {ok}, blocksPath: {throttled, none}},
 			wantReply:    foundOnly,
 			wantRequests: []string{searchPath, readPath, blocksPath},
+		},
+		{
+			name:         "the blocks request is redirected",
+			body:         `{"user_id":"auth0|jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{readPath: {ok}, blocksPath: {redirected}, elsewhere: {none}},
+			wantReply:    foundOnly,
+			wantRequests: []string{readPath, blocksPath},
+		},
+		{
+			name: "the blocks request is redirected to itself",
+			body: `{"username":"jdoe"}`,
+			scripts: map[string][]scriptedAnswer{searchPath: {okList}, readPath: {ok},
+				blocksPath: {{status: http.StatusTemporaryRedirect, location: blocksPath}}},
+			wantReply:    foundOnly,
+			wantRequests: []string{searchPath, readPath, blocksPath},
+		},
+		{
+			name:         "the read is redirected",
+			body:         `{"user_id":"auth0|jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{readPath: {redirected}, elsewhere: {ok}, blocksPath: {none}},
+			wantReply:    unavailable,
+			wantRequests: []string{readPath},
+		},
+		{
+			name:         "the search is redirected",
+			body:         `{"username":"jdoe"}`,
+			scripts:      map[string][]scriptedAnswer{searchPath: {redirected}, elsewhere: {okList}, readPath: {ok}, blocksPath: {none}},
+			wantReply:    unavailable,
+			wantRequests: []string{searchPath},
 		},
 	}
 
@@ -426,6 +464,7 @@ func (s stallingBlocks) RoundTrip(req *http.Request) (*http.Response, error) {
 // still returns the whole account, without the field, and logs one warning.
 func TestUserAccountReader_SignInBlocked(t *testing.T) {
 	const (
+		searchPath = "/api/v2/users"
 		readPath   = "/api/v2/users/auth0|jdoe"
 		blocksPath = "/api/v2/user-blocks/auth0|jdoe"
 		record     = `{"user_id":"auth0|jdoe","email":"jdoe@example.test","email_verified":true,"user_metadata":{"name":"Jo Doe"},` +
@@ -443,6 +482,9 @@ func TestUserAccountReader_SignInBlocked(t *testing.T) {
 		// blocks is Auth0's answer to the blocks request; stalled means none.
 		blocks  scriptedAnswer
 		stalled bool
+		// byUsername reads the account by username: the blocks request is then
+		// the third to Auth0, after the search and the read.
+		byUsername bool
 		// want is the field as the reply holds it; empty when it must be absent.
 		want string
 		// wantWarning is the error of the one warning, when the field is absent.
@@ -521,8 +563,19 @@ func TestUserAccountReader_SignInBlocked(t *testing.T) {
 			wantWarning: "failed to read sign-in blocks: no usable answer",
 		},
 		{
+			name:        "a redirect",
+			blocks:      scriptedAnswer{status: http.StatusFound, location: "/api/v2/elsewhere", body: `jdoe.blocked 192.0.2.10`},
+			wantWarning: "failed to read sign-in blocks: status code: 302",
+		},
+		{
 			name:        "no answer in time",
 			stalled:     true,
+			wantWarning: "failed to read sign-in blocks: context deadline exceeded",
+		},
+		{
+			name:        "no answer in time, as the third request",
+			stalled:     true,
+			byUsername:  true,
 			wantWarning: "failed to read sign-in blocks: context deadline exceeded",
 		},
 	}
@@ -535,9 +588,16 @@ func TestUserAccountReader_SignInBlocked(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(previous) })
 
 			api := &scriptedAPI{scripts: map[string][]scriptedAnswer{
+				searchPath: {{status: http.StatusOK, body: "[" + record + "]"}},
 				readPath:   {{status: http.StatusOK, body: record}},
 				blocksPath: {tt.blocks},
+				// Where a redirect points: it would answer "no block".
+				"/api/v2/elsewhere": {{status: http.StatusOK, body: `{"blocked_for":[]}`}},
 			}}
+			body, by, wantRequests := `{"user_id":"auth0|jdoe"}`, "user_id", []string{readPath, blocksPath}
+			if tt.byUsername {
+				body, by, wantRequests = `{"username":"jdoe"}`, "username", []string{searchPath, readPath, blocksPath}
+			}
 			var transport http.RoundTripper = api
 			timeout := time.Minute
 			if tt.stalled {
@@ -552,13 +612,13 @@ func TestUserAccountReader_SignInBlocked(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			start := time.Now()
-			reply, err := handler.GetUserAccount(ctx, accountMessage{data: `{"user_id":"auth0|jdoe"}`})
+			reply, err := handler.GetUserAccount(ctx, accountMessage{data: body})
 
 			require.NoError(t, err)
 			assert.Less(t, time.Since(start), 5*time.Second)
 			assert.JSONEq(t, replyStart+tt.want+replyEnd, string(reply))
 			assert.Equal(t, tt.want == "", !strings.Contains(string(reply), "sign_in_blocked"))
-			assert.Equal(t, []string{readPath, blocksPath}, api.requests, "the blocks request is sent once")
+			assert.Equal(t, wantRequests, api.requests, "each request is sent once")
 
 			got := logs.String()
 			for _, absent := range ofABlock {
@@ -574,7 +634,7 @@ func TestUserAccountReader_SignInBlocked(t *testing.T) {
 			}
 			assert.Equal(t, 1, strings.Count(got, `"level":"WARN"`))
 			assert.Contains(t, got, `"level":"WARN","msg":"user account sign-in block is not known","error":"`+tt.wantWarning+`"}`)
-			assert.Contains(t, got, `"msg":"user account read","by":"user_id","outcome":"found"`)
+			assert.Contains(t, got, `"msg":"user account read","by":"`+by+`","outcome":"found"`)
 		})
 	}
 }

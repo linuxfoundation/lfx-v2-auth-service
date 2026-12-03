@@ -646,37 +646,74 @@ func TestGetUserAccount_SignInBlockedOmittedWhenBackendHasNone(t *testing.T) {
 
 // The blocks request runs inside the deadline of the read. When the identity
 // provider reads the account and then never answers about its blocks, the
-// reply is the account, without the field, when the deadline passes.
+// reply is the account, without the field, when the deadline passes: by user
+// ID, where the blocks request is the second to the provider, and by
+// username, where it is the third. A wait for a token of the bucket is inside
+// that deadline too, not added to it.
 func TestUserAccountLookup_SignInBlocksNeverAnswered(t *testing.T) {
-	var deadlines []time.Time
-	reader := &signInBlockReader{mockUserServiceReader: accountReader(t, nil)}
-	reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
-		deadline, _ := ctx.Deadline()
-		deadlines = append(deadlines, deadline)
-		return databaseLoginUser(false), nil
+	tests := []struct {
+		name        string
+		body        string
+		waitsFirst  bool
+		wantStalled []string
+	}{
+		{name: "by user ID", body: `{"user_id":"auth0|jdoe"}`, wantStalled: []string{"read", "blocks"}},
+		{name: "by username", body: `{"username":"jdoe"}`, wantStalled: []string{"search", "read", "blocks"}},
+		{name: "by username, after a wait for a token", body: `{"username":"jdoe"}`, waitsFirst: true, wantStalled: []string{"search", "read", "blocks"}},
 	}
-	reader.signInBlocked = func(ctx context.Context, _ *model.User) (bool, error) {
-		deadline, _ := ctx.Deadline()
-		deadlines = append(deadlines, deadline)
-		<-ctx.Done()
-		return false, errors.NewUnexpected("failed to read sign-in blocks", ctx.Err())
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			var deadlines []time.Time
+			called := func(ctx context.Context, call string) {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				calls = append(calls, call)
+				deadlines = append(deadlines, deadline)
+			}
+			reader := &signInBlockReader{mockUserServiceReader: accountReader(t, nil)}
+			reader.searchUserFunc = func(ctx context.Context, _ *model.User, _ string) (*model.User, error) {
+				called(ctx, "search")
+				return &model.User{UserID: "auth0|jdoe"}, nil
+			}
+			reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
+				called(ctx, "read")
+				return databaseLoginUser(false), nil
+			}
+			reader.signInBlocked = func(ctx context.Context, _ *model.User) (bool, error) {
+				called(ctx, "blocks")
+				<-ctx.Done()
+				return false, errors.NewUnexpected("failed to read sign-in blocks", ctx.Err())
+			}
+			handler := newAccountHandler(t, WithUserAccountReaderForMessageHandler(reader))
+			handler.userAccountTimeout = 60 * time.Millisecond
+			if tt.waitsFirst {
+				handler.userAccountLimiter.full = time.Now().Add(userAccountRateBurst * time.Second)
+				handler.userAccountLimiter.sleep = func(ctx context.Context, _ time.Duration) bool {
+					return sleepContext(ctx, 20*time.Millisecond)
+				}
+			}
+
+			start := time.Now()
+			reply := readUserAccount(t, handler, tt.body)
+			elapsed := time.Since(start)
+
+			require.GreaterOrEqual(t, elapsed, 60*time.Millisecond)
+			require.Less(t, elapsed, 5*time.Second)
+			require.Equal(t, "jdoe", accountData(t, reply).Username)
+			require.Len(t, accountData(t, reply).Emails, 2)
+			require.NotContains(t, reply, "sign_in_blocked")
+			require.Equal(t, tt.wantStalled, calls)
+			require.Equal(t, 1, reader.asked)
+			// One deadline for the whole request, set when it started: every
+			// call has it, and the blocks request gets what the others left.
+			for _, deadline := range deadlines {
+				require.Equal(t, deadlines[0], deadline)
+			}
+			require.WithinDuration(t, start.Add(60*time.Millisecond), deadlines[0], 15*time.Millisecond)
+		})
 	}
-	handler := newAccountHandler(t, WithUserAccountReaderForMessageHandler(reader))
-	handler.userAccountTimeout = 40 * time.Millisecond
-
-	start := time.Now()
-	reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
-
-	require.Less(t, time.Since(start), 5*time.Second)
-	require.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond)
-	require.Equal(t, "jdoe", accountData(t, reply).Username)
-	require.Len(t, accountData(t, reply).Emails, 2)
-	require.NotContains(t, reply, "sign_in_blocked")
-	require.Equal(t, 1, reader.asked)
-	// One deadline for the whole request: the blocks request gets what the read left.
-	require.Len(t, deadlines, 2)
-	require.Equal(t, deadlines[0], deadlines[1])
-	require.WithinDuration(t, start.Add(40*time.Millisecond), deadlines[1], 15*time.Millisecond)
 }
 
 // A backend can serve the account read through a reader of its own, which then

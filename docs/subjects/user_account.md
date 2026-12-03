@@ -128,7 +128,7 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 - A read makes at most three requests to the identity provider, with the service's own credentials: a search for the
   username, sent as a quoted exact value so that no character of it is read as query syntax, a read of the record by
   ID, and a read of its blocks of sign-in. A read by `user_id` makes the last two. Each is sent once: this subject
-  does not retry a failed or throttled request.
+  does not retry a failed or throttled request, and does not follow a redirect, which it takes for a failure.
 
 ---
 
