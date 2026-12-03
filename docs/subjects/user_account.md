@@ -20,7 +20,8 @@ strings from `pkg/api`.
 
 ## Account Read
 
-Returns one account's LFID username, display name, emails, linked logins and administrator block.
+Returns one account's LFID username, display name, emails, linked logins and administrator block, and whether
+sign-in to it is blocked after failed sign-in attempts.
 
 **Subject:** `lfx.auth-service.user_account.read`
 **Pattern:** Request/Reply
@@ -57,6 +58,7 @@ read as what it is.
     "username": "jdoe",
     "name": "Jo Doe",
     "blocked": false,
+    "sign_in_blocked": false,
     "emails": [
       { "email": "jdoe@example.test", "primary": true, "verified": true },
       { "email": "j.doe@example.test", "primary": false, "verified": false }
@@ -73,7 +75,8 @@ read as what it is.
 | --- | --- |
 | `username` | The LFID username: the ID of the identity on the `Username-Password-Authentication` connection. When the record has no such identity, the record's own username, unless the record's primary login is one of its other identities (the record's username is then that login's, not an LFID). Omitted when empty |
 | `name` | The display name from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `name`. A login's own display name is never returned. Omitted when empty |
-| `blocked` | `true` when an administrator has blocked the account at the identity provider. It says nothing about a lock after failed sign-ins. Omitted with Authelia and the mock, which have no such state |
+| `blocked` | `true` when an administrator has blocked the account at the identity provider. It says nothing about a block after failed sign-ins, which is `sign_in_blocked`. Omitted with Authelia and the mock, which have no such state |
+| `sign_in_blocked` | `true` when the identity provider holds at least one brute-force protection block for the account: sign-in is blocked after failed sign-in attempts. `false` when it holds none. Such a block is for a login identifier of the account and usually for one IP address, so the person may still be able to sign in from another address: it is not a lock of the account, and it is not an administrator's block, which is `blocked`. **Omitted when not known:** with Authelia and the mock, which have no such state, and when the identity provider could not be asked (see [Read Notes](#read-notes)). A missing field never means `false` |
 | `emails` | The addresses [`user_emails.read`](user_emails.md) returns: first the primary email, with `primary: true`, then each identity on the `email` connection. Never `null` |
 | `emails[].verified` | Whether the account holds the address as verified. An address that is both the primary email and a linked email is listed once, as the primary, and is verified when either says so. Authelia and the mock keep no verified flag for the primary email |
 | `logins` | One entry for each linked login that is neither a linked email nor the LFID login, in the identity provider's order. Never `null` |
@@ -81,7 +84,8 @@ read as what it is.
 | `logins[].handle` | The login name at the provider, returned for `github` only: the value recorded when the login was linked or last used. A handle for another provider would be an additive change |
 
 A social login's own profile email is not an email of the account and is not listed. The reply holds no user ID, no
-identity ID and no connection name.
+identity ID and no connection name, and nothing of a block of sign-in but that there is one: no IP address, no login
+identifier and no count.
 
 **Error Replies** (the complete list):
 
@@ -92,7 +96,8 @@ identity ID and no connection name.
 | `{"success":false,"error":"user account read is unavailable"}` | Everything else: no token within 2 seconds (see [Bounds](#bounds)), or the identity provider failed, throttled or timed out |
 
 `user not found` is decided before any other failure, so a failure of the identity provider is never reported as a
-missing account.
+missing account. A failure to read the blocks of sign-in is no error: the reply is the account, without
+`sign_in_blocked`.
 
 ### Read Example
 
@@ -108,14 +113,22 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
   the reply is `user not found`.
 - The identity provider's search is eventually consistent: an account created or linked moments ago can be
   `user not found` by `username`. By `user_id` it cannot.
+- `sign_in_blocked` comes from one more request to the identity provider, made once the record is read: with Auth0,
+  the blocks of the user ID that brute-force protection enforces at that moment (`GET /api/v2/user-blocks/{id}` with
+  `consider_brute_force_enablement=true`, under the `read:users` scope the record is read with). Only whether there
+  is a block is read from the answer. If that request fails, is throttled, or has no answer when the request's
+  deadline passes, the reply is still the account, without `sign_in_blocked`: it never fails the read.
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
-  record. The reply, emails and handles are not logged, and the requests to the identity provider record no span,
-  since their URL holds the identifier. With Auth0, a username or a user ID appears only redacted, at debug level. The
-  mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for in its own log
-  lines.
-- A read makes at most two requests to the identity provider, with the service's own credentials: a search for the
-  username, sent as a quoted exact value so that no character of it is read as query syntax, and a read of the record
-  by ID. Each is sent once: this subject does not retry a failed or throttled request.
+  record. A blocks request that failed adds one warning with the kind of failure (a status code, a time-out) and
+  nothing of the account or of a block. The reply, emails and handles are not logged, nor is anything of a block, and
+  the requests to the identity provider record no span, since their URL holds the identifier. With Auth0, a username
+  or a user ID appears only redacted, at debug level and in the HTTP client's record of a request that got no answer.
+  The mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for in its own
+  log lines.
+- A read makes at most three requests to the identity provider, with the service's own credentials: a search for the
+  username, sent as a quoted exact value so that no character of it is read as query syntax, a read of the record by
+  ID, and a read of its blocks of sign-in. A read by `user_id` makes the last two. Each is sent once: this subject
+  does not retry a failed or throttled request.
 
 ---
 
@@ -227,22 +240,32 @@ Management API budget with sign-in and profile flows. Callers are not asked to l
 - **One request at a time.** Like every subject of this service, each of the two is handled one message at a time per
   process.
 - **Rate.** The two subjects share one token bucket per process: 1 request a second sustained, with a burst of 5. A
-  request takes a token before any call to the identity provider. With none there it waits for one, up to 2 seconds;
-  if none can arrive within 2 seconds it replies the subject's `unavailable` string at once. An `invalid request`
-  takes no token.
+  request takes one token, however many calls it then makes, before any call to the identity provider. With none
+  there it waits for one, up to 2 seconds; if none can arrive within 2 seconds it replies the subject's `unavailable`
+  string at once. An `invalid request` takes no token.
 - **Deadline.** A handler replies within 10 seconds of starting a request, the wait for a token included, and the wait
   for the service's own access token when it has to be renewed. The requests that wait for that token share one fetch
   of it. A fetch that outlives them is not cancelled: it ends by the token manager's own bound, and its token serves
-  the next request. The time a message waits behind another in the service's subscription is outside that bound: a
-  caller can time out first, and a request whose caller gave up can still run. A caller's request timeout must be
-  longer than 10 seconds (the LFX MCP server uses 12).
+  the next request. Every call of a request runs inside that one deadline: the read of the blocks of sign-in has what
+  the read of the record left, and when that runs out the account is returned without `sign_in_blocked`. The time a
+  message waits behind another in the service's subscription is outside that bound: a caller can time out first, and a
+  request whose caller gave up can still run. A caller's request timeout must be longer than 10 seconds (the LFX MCP
+  server uses 12).
 
-A request costs at most two Management API calls, since neither subject retries one: a read by username makes a search
-and a read, a search of one name term makes a prefix query and an exact lookup, and every other request makes one. The
-bucket is per process because the replicas share no state: with the chart's default of three replicas the two subjects
-add at most 3 requests a second, 15 in a burst, so at most 6 Management API calls a second. The total moves with the
-replica count. The rate is chosen to stay a small part of the rate limits Auth0 publishes for the Management API; it
-does not rest on a limit measured on the tenant in use.
+A request costs at most three Management API calls, since neither subject retries one:
+
+| Request | Calls | Which |
+| --- | --- | --- |
+| A read by `username` | 3 | A search, a read of the record, a read of its blocks of sign-in |
+| A read by `user_id` | 2 | A read of the record, a read of its blocks of sign-in |
+| A search of one name term | 2 | A prefix query, an exact lookup |
+| Any other search | 1 | A query |
+
+The bucket is per process because the replicas share no state: with the chart's default of three replicas the two
+subjects add at most 3 requests a second (3 replicas × 1 a second) and 15 in a burst (3 replicas × 5). At three calls
+a request that is at most 9 Management API calls a second (3 × 3), and at most 45 for a burst (15 × 3). The total
+moves with the replica count. The rate is chosen to stay a small part of the rate limits Auth0 publishes for the
+Management API; it does not rest on a limit measured on the tenant in use.
 
 The numbers are constants in `internal/service/user_account.go`. They are deliberately not a chart value or an
 environment variable: changing them changes what these subjects promise, so it goes through review.
