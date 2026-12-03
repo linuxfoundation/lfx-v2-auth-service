@@ -67,9 +67,11 @@ Every event has the same envelope. Event-specific fields are in `data`.
 | `lfx-events.identity.user_merged` | `merged_user` |
 | `lfx-events.identity.user_deleted` | — |
 
-- `email`, `old_email`, `new_email` (string): email addresses, lowercased.
-  - `email_added` and `primary_email_changed` are published only for
-    verified addresses.
+- `email`, `old_email`, `new_email` (string): email addresses, as stored in
+  the identity provider. Consumers may compare them case-insensitively.
+  - Email events are published only for verified addresses. An address is
+    announced with `email_added` when it is verified, and an unverified
+    address never appears in any event.
   - In `meeting_email_changed`, `new_email` is an empty string when the
     meeting-invitation address is reset to the default.
 - `provider` (string): the identity provider connection, such as `github`
@@ -89,15 +91,17 @@ Every event has the same envelope. Event-specific fields are in `data`.
    not apply two events for the same user concurrently.
 2. **Idempotency:** consumers dedupe on the `Nats-Msg-Id` header, and
    applying an event twice must leave the same state.
-3. **Trusted emails:** consumers must treat addresses in `email_added` and
-   `primary_email_changed` as verified.
+3. **Trusted emails:** consumers must treat every address in an email event
+   as verified.
 4. **Single primary:** a consumer of `primary_email_changed` promotes the new
    row and demotes the old row in one write. It inserts the new address as
    primary if it does not exist, and leaves exactly one primary if it finds
    zero or several.
-5. **Meeting email:** removing the address that receives meeting invitations
-   publishes `email_removed` and then `meeting_email_changed` with an empty
-   `new_email`.
+5. **Removing an address:** the primary address and the meeting-invitation
+   address cannot be removed. Removing one of them first moves the role away
+   from it (for the meeting-invitation address, possibly a reset to the
+   default), so `primary_email_changed` or `meeting_email_changed` comes
+   before the address's `email_removed`.
 
 ## Replaced subjects
 
