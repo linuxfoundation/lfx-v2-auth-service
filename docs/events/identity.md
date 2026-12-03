@@ -103,7 +103,9 @@ Every event has the same envelope. Event-specific fields are in `data`.
 ## Consumer rules
 
 1. **Ordering:** consumers process events per user in stream order and must
-   not apply two events for the same user concurrently.
+   not apply two events for the same user concurrently. A `user_merged`
+   event counts as an event for both `user` and `merged_user`: do not start
+   it while an earlier event for either is still being applied.
 2. **Idempotency:** consumers dedupe on the `Nats-Msg-Id` header, and
    applying an event twice must leave the same state.
 3. **Trusted emails:** consumers must treat every address in an email event
