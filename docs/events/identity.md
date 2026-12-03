@@ -80,8 +80,9 @@ Every event has the same envelope. Event-specific fields are in `data`.
   - Email events are published only for verified addresses. An address is
     announced with `email_added` when it is verified, and an unverified
     address never appears in any event.
-  - In `meeting_email_changed`, `new_email` is an empty string when the
-    meeting-invitation address is reset to the default.
+  - In `meeting_email_changed`, `old_email` is an empty string when no
+    meeting-invitation address was set, and `new_email` is an empty string
+    when it is reset to the default. Empty values are not addresses.
 - `provider` (string): the identity's provider, such as `github`,
   `google-oauth2`, `oauth2` or `samlp`.
 - `connection` (string): the connection the identity signs in through, such
