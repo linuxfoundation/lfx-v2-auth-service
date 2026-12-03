@@ -63,7 +63,9 @@ type UserAccount struct {
 	// block of sign-in to the account after failed sign-in attempts. Such a
 	// block is for a login identifier of the account and usually for one IP
 	// address, so the person may still be able to sign in from another
-	// address: it is not a lock of the account.
+	// address. The value does not say so: a block of sign-in from every
+	// address, which a provider set to lock accounts makes, reads true as
+	// well.
 	//
 	// It is nil, and omitted, when that is not known: the identity provider
 	// has no such state, or could not be asked. A missing value never means
