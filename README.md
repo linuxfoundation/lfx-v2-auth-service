@@ -72,6 +72,7 @@ has the full reference (subjects, payloads, examples):
 - **[User Search](docs/subjects/user_search.md)** — search users by LFID, email, or name (impersonators only)
 - **[User Account Lookup](docs/subjects/user_account.md)** — read an account, and search accounts by name (trusted internal services only)
 - **[User Email Verified](docs/subjects/user_email_verified.md)** — event published when a user is first seen with a verified email
+- **[Identity Events](docs/events/identity.md)** — durable user-change events published under `lfx-events.identity.>`
 - **[Indexer Contract](docs/indexer-contract.md)** — data sent to the indexer service (currently none)
 
 For end-to-end authentication flows, see **[Auth Flows](docs/auth-flows/README.md)**.

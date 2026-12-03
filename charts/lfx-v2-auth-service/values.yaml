@@ -201,6 +201,35 @@ nats:
     # compression is a boolean to determine if the KV bucket should be compressed
     compression: false
 
+  # stream_identity_events is the JetStream stream for the identity events this
+  # service publishes (docs/events/identity.md).
+  stream_identity_events:
+    # creation controls whether the stream is provisioned by this chart
+    creation: true
+    # keep preserves the stream during helm uninstall to avoid message loss
+    keep: true
+    # name is the NATS stream name
+    name: identity_events
+    # subjects binds the identity event source
+    subjects:
+      - lfx-events.identity.>
+    # storage is the storage backend for the stream
+    storage: file
+    # retention keeps messages until maxAge, whether or not they are consumed
+    retention: limits
+    # maxAge keeps events for 7 days so a late or resumed consumer catches up
+    maxAge: 168h
+    # maxBytes is unlimited; maxAge is the primary eviction mechanism
+    maxBytes: -1
+    # maxMsgs is unlimited; maxAge is the primary eviction mechanism
+    maxMsgs: -1
+    # replicas matches the NATS cluster size for durability
+    replicas: 3
+    # compression reduces storage cost for JSON payloads
+    compression: s2
+    # duplicateWindow is how long a Nats-Msg-Id is remembered for deduplication
+    duplicateWindow: 2m
+
 # serviceAccount is the configuration for the Kubernetes service account
 ## This will be used only if the USER_REPOSITORY_TYPE is authelia
 serviceAccount:
