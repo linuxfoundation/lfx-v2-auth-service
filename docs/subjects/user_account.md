@@ -264,8 +264,13 @@ A request costs at most three Management API calls, since neither subject retrie
 The bucket is per process because the replicas share no state: with the chart's default of three replicas the two
 subjects add at most 3 requests a second (3 replicas × 1 a second) and 15 in a burst (3 replicas × 5). At three calls
 a request that is at most 9 Management API calls a second (3 × 3), and at most 45 for a burst (15 × 3). The total
-moves with the replica count. The rate is chosen to stay a small part of the rate limits Auth0 publishes for the
-Management API; it does not rest on a limit measured on the tenant in use.
+moves with the replica count.
+
+These are caps, reached only while the two subjects are called without pause. They are to be read against the
+sustained and burst limits Auth0 publishes for the Management API, which differ by plan and by kind of tenant: the caps
+do not rest on a limit measured on the tenant in use. Where Auth0 throttles a call all the same, its request replies
+the subject's `unavailable` string, or returns the account without `sign_in_blocked` when the call was the read of the
+blocks of sign-in.
 
 The numbers are constants in `internal/service/user_account.go`. They are deliberately not a chart value or an
 environment variable: changing them changes what these subjects promise, so it goes through review.
