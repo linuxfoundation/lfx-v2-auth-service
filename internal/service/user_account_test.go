@@ -781,33 +781,59 @@ func TestGetUserAccount_ReturnsNoOtherProfileField(t *testing.T) {
 }
 
 // The organization, the job title and the country of the account read are
-// those user_metadata.read returns for the same record.
+// those user_metadata.read returns for the same record, without the white
+// space around them: user_metadata.read returns a value as it is stored.
 func TestGetUserAccount_ProfileFieldsMatchUserMetadataRead(t *testing.T) {
-	reader := &mockUserServiceReader{
-		getUserFunc: func(context.Context, *model.User) (*model.User, error) {
-			return profileUser(), nil
-		},
-	}
-	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
-
 	type profile struct {
 		Organization string `json:"organization"`
 		JobTitle     string `json:"job_title"`
 		Country      string `json:"country"`
 	}
-	metadataReply, err := handler.GetUserMetadata(context.Background(), &mockTransportMessenger{data: []byte("auth0|jdoe")})
-	require.NoError(t, err)
-	var userMetadata struct {
-		Success bool    `json:"success"`
-		Data    profile `json:"data"`
+	tests := []struct {
+		name   string
+		stored profile
+	}{
+		{name: "values as they are", stored: profile{Organization: "Example Corp", JobTitle: "Engineer", Country: "Spain"}},
+		{name: "values stored with white space around them", stored: profile{Organization: "  Example Corp ", JobTitle: "\tEngineer", Country: "Spain\n"}},
 	}
-	require.NoError(t, json.Unmarshal(metadataReply, &userMetadata))
-	require.True(t, userMetadata.Success, "reply: %s", metadataReply)
 
-	account := accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &mockUserServiceReader{
+				getUserFunc: func(context.Context, *model.User) (*model.User, error) {
+					user := databaseLoginUser(false)
+					user.UserMetadata.Organization = converters.StringPtr(tt.stored.Organization)
+					user.UserMetadata.JobTitle = converters.StringPtr(tt.stored.JobTitle)
+					user.UserMetadata.Country = converters.StringPtr(tt.stored.Country)
+					return user, nil
+				},
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
 
-	require.Equal(t, profile{Organization: "Example Corp", JobTitle: "Engineer", Country: "Spain"}, userMetadata.Data)
-	require.Equal(t, userMetadata.Data, profile{Organization: account.Organization, JobTitle: account.JobTitle, Country: account.Country})
+			metadataReply, err := handler.GetUserMetadata(context.Background(), &mockTransportMessenger{data: []byte("auth0|jdoe")})
+			require.NoError(t, err)
+			var userMetadata struct {
+				Success bool    `json:"success"`
+				Data    profile `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(metadataReply, &userMetadata))
+			require.True(t, userMetadata.Success, "reply: %s", metadataReply)
+			require.Equal(t, tt.stored, userMetadata.Data)
+
+			account := accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+
+			require.Equal(t,
+				profile{
+					Organization: strings.TrimSpace(userMetadata.Data.Organization),
+					JobTitle:     strings.TrimSpace(userMetadata.Data.JobTitle),
+					Country:      strings.TrimSpace(userMetadata.Data.Country),
+				},
+				profile{Organization: account.Organization, JobTitle: account.JobTitle, Country: account.Country},
+			)
+			require.Equal(t, profile{Organization: "Example Corp", JobTitle: "Engineer", Country: "Spain"},
+				profile{Organization: account.Organization, JobTitle: account.JobTitle, Country: account.Country})
+		})
+	}
 }
 
 // mockAccountSearcher is a mock implementation of port.UserAccountSearcher.

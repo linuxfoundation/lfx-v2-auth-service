@@ -123,8 +123,8 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
   record. The reply, emails, handles and profile values are not logged, and the requests to the identity provider
   record no span, since their URL holds the identifier. With Auth0, a username or a user ID appears only redacted, at
-  debug level. The mock backend, which is for local use with synthetic accounts, holds in its own log lines the
-  identifier it is asked for and, for a read by username, the synthetic record it found.
+  debug level. The mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for
+  in its own log lines.
 - A read makes at most two requests to the identity provider, with the service's own credentials: a search for the
   username, sent as a quoted exact value so that no character of it is read as query syntax, and a read of the record
   by ID. Each is sent once: this subject does not retry a failed or throttled request. The organization, the job
