@@ -5,6 +5,7 @@ package auth0
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,7 +25,7 @@ import (
 // userAccountReader reads users for the account read. It makes its requests
 // through the client of the user search, for the two
 // things that client does: it never retries, since the account read promises
-// at most two Management API calls a request and a retry would add calls
+// at most three Management API calls a request and a retry would add calls
 // exactly when Auth0 is failing or throttling; and it records no span, since
 // the request URL holds the username or the user ID that is looked up.
 type userAccountReader struct {
@@ -189,4 +190,63 @@ func (r *userAccountReader) GetUser(ctx context.Context, user *model.User) (*mod
 		return nil, err
 	}
 	return r.reader.GetUser(ctx, user)
+}
+
+// The account read reports blocks of sign-in, so its reader can read them.
+var _ port.UserSignInBlockReader = (*userAccountReader)(nil)
+
+// errSignInBlocksNoAnswer is the failure of a blocks request that got no
+// answer, or one that could not be read.
+var errSignInBlocksNoAnswer = stderrors.New("no usable answer")
+
+// SignInBlocked reports whether Auth0 holds at least one brute-force
+// protection block for the account, with one request: sign-in is blocked after
+// failed attempts, for a login identifier of the account and usually for one
+// IP address. It asks for the blocks Auth0 enforces now, since a block that is
+// not enforced stops nobody from signing in.
+//
+// Only the number of blocks is read. Each one is decoded into an empty struct,
+// so no identifier and no IP address of a block is ever held, returned or
+// logged.
+//
+// The error says what kind of failure it was and nothing more. The request's
+// own error is dropped: it carries Auth0's answer, and its text can hold the
+// request URL.
+func (r *userAccountReader) SignInBlocked(ctx context.Context, user *model.User) (bool, error) {
+	if user.UserID == "" {
+		return false, errors.NewValidation("user_id is required to read sign-in blocks")
+	}
+	token, err := r.tokens.GetToken(ctx)
+	if err != nil {
+		return false, errors.NewUnexpected("failed to get M2M token", err)
+	}
+
+	endpoint := fmt.Sprintf("https://%s/api/v2/user-blocks/%s?consider_brute_force_enablement=true",
+		r.reader.config.Domain,
+		url.PathEscape(user.UserID),
+	)
+
+	// A pointer, so that an empty body or a null is told from an answer with
+	// no block: the first is not an answer, and must not read as "none".
+	var blocks *struct {
+		BlockedFor []struct{} `json:"blocked_for"`
+	}
+	statusCode, errCall := httpclient.NewAPIRequest(
+		r.reader.httpClient,
+		httpclient.WithMethod(http.MethodGet),
+		httpclient.WithURL(endpoint),
+		httpclient.WithToken(token),
+		httpclient.WithDescription("read user account sign-in blocks"),
+	).Call(ctx, &blocks)
+
+	const failed = "failed to read sign-in blocks"
+	switch {
+	case errCall != nil && ctx.Err() != nil:
+		return false, errors.NewUnexpected(failed, ctx.Err())
+	case errCall != nil && statusCode > 0:
+		return false, errors.NewUnexpected(failed, fmt.Errorf("status code: %d", statusCode))
+	case errCall != nil || blocks == nil:
+		return false, errors.NewUnexpected(failed, errSignInBlocksNoAnswer)
+	}
+	return len(blocks.BlockedFor) > 0, nil
 }

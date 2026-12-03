@@ -446,6 +446,239 @@ func TestUserAccountLookup_ProviderNeverAnswers(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 }
 
+// signInBlockReader is an account reader whose backend can say whether sign-in
+// to an account is blocked. It counts the times it is asked.
+type signInBlockReader struct {
+	*mockUserServiceReader
+	signInBlocked func(ctx context.Context, user *model.User) (bool, error)
+	asked         int
+}
+
+func (r *signInBlockReader) SignInBlocked(ctx context.Context, user *model.User) (bool, error) {
+	r.asked++
+	return r.signInBlocked(ctx, user)
+}
+
+// The account read asks the reader that read the record whether sign-in is
+// blocked, once, with that record, and returns the answer as sign_in_blocked.
+// A failure to answer leaves the field out and fails nothing.
+func TestGetUserAccount_SignInBlocked(t *testing.T) {
+	const account = `"username":"jdoe","name":"Jo Doe","blocked":false,` +
+		`"emails":[{"email":"jdoe@example.test","primary":true,"verified":true},` +
+		`{"email":"j.doe@example.test","primary":false,"verified":false}],` +
+		`"logins":[{"provider":"github","handle":"jdoe-gh"}]`
+
+	tests := []struct {
+		name      string
+		blocked   bool
+		err       error
+		wantReply string
+	}{
+		{name: "blocked", blocked: true, wantReply: `{"success":true,"data":{"sign_in_blocked":true,` + account + `}}`},
+		{name: "not blocked", blocked: false, wantReply: `{"success":true,"data":{"sign_in_blocked":false,` + account + `}}`},
+		{
+			name:      "not known",
+			err:       errors.NewUnexpected("failed to read sign-in blocks", fmt.Errorf("status code: 503")),
+			wantReply: `{"success":true,"data":{` + account + `}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, body := range []string{`{"user_id":"auth0|jdoe"}`, `{"username":"jdoe"}`} {
+			t.Run(tt.name+" "+body, func(t *testing.T) {
+				var logs bytes.Buffer
+				previous := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				t.Cleanup(func() { slog.SetDefault(previous) })
+
+				var calls []string
+				reader := &signInBlockReader{mockUserServiceReader: accountReader(t, nil)}
+				reader.searchUserFunc = func(context.Context, *model.User, string) (*model.User, error) {
+					calls = append(calls, "search")
+					return &model.User{UserID: "auth0|jdoe"}, nil
+				}
+				reader.getUserFunc = func(context.Context, *model.User) (*model.User, error) {
+					calls = append(calls, "read")
+					return databaseLoginUser(false), nil
+				}
+				reader.signInBlocked = func(ctx context.Context, user *model.User) (bool, error) {
+					calls = append(calls, "blocks")
+					// The record that was read, within the request's deadline.
+					require.Equal(t, "auth0|jdoe", user.UserID)
+					require.Len(t, user.Identities, 3)
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.InDelta(t, float64(10*time.Second), float64(time.Until(deadline)), float64(2*time.Second))
+					return tt.blocked, tt.err
+				}
+				handler := newAccountHandler(t, WithUserAccountReaderForMessageHandler(reader))
+
+				reply := readUserAccount(t, handler, body)
+
+				require.JSONEq(t, tt.wantReply, reply)
+				require.Equal(t, tt.err != nil, !strings.Contains(reply, "sign_in_blocked"))
+				want := []string{"read", "blocks"}
+				if strings.Contains(body, "username") {
+					want = []string{"search", "read", "blocks"}
+				}
+				require.Equal(t, want, calls)
+				// One take of the token bucket, whatever the read asks of the provider.
+				require.WithinDuration(t, time.Now().Add(time.Second), handler.userAccountLimiter.full, 500*time.Millisecond)
+
+				got := logs.String()
+				require.Contains(t, got, `"msg":"user account read"`)
+				require.Contains(t, got, `"outcome":"found"`)
+				if tt.err == nil {
+					require.NotContains(t, got, `"level":"WARN"`)
+					return
+				}
+				require.Equal(t, 1, strings.Count(got, `"level":"WARN"`))
+				require.Contains(t, got, `"level":"WARN","msg":"user account sign-in block is not known","error":"failed to read sign-in blocks: status code: 503"}`)
+				require.NotContains(t, got, "jdoe")
+			})
+		}
+	}
+}
+
+// The provider is asked for the blocks of an account that was read, and of no
+// other: not when the request is refused, the account is missing or the read
+// failed.
+func TestGetUserAccount_SignInBlockedNotAskedWithoutAnAccount(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		search    func(context.Context, *model.User, string) (*model.User, error)
+		read      func(context.Context, *model.User) (*model.User, error)
+		noToken   bool
+		wantReply string
+	}{
+		{name: "an invalid request", body: `{}`, wantReply: replyInvalidRequest},
+		{name: "no token in the bucket", body: `{"user_id":"auth0|jdoe"}`, noToken: true, wantReply: replyReadUnavailable},
+		{
+			name: "the search finds no account",
+			body: `{"username":"jdoe"}`,
+			search: func(context.Context, *model.User, string) (*model.User, error) {
+				return nil, errors.NewNotFound("user not found")
+			},
+			wantReply: replyUserNotFound,
+		},
+		{
+			name: "the search fails",
+			body: `{"username":"jdoe"}`,
+			search: func(context.Context, *model.User, string) (*model.User, error) {
+				return nil, errors.NewUnexpected("failed to search user")
+			},
+			wantReply: replyReadUnavailable,
+		},
+		{
+			name: "the record is missing",
+			body: `{"user_id":"auth0|jdoe"}`,
+			read: func(context.Context, *model.User) (*model.User, error) {
+				return nil, errors.NewNotFound("user not found")
+			},
+			wantReply: replyUserNotFound,
+		},
+		{
+			name: "the read fails",
+			body: `{"user_id":"auth0|jdoe"}`,
+			read: func(context.Context, *model.User) (*model.User, error) {
+				return nil, errors.NewUnexpected("failed to get user")
+			},
+			wantReply: replyReadUnavailable,
+		},
+		{
+			name: "the record no longer holds the username",
+			body: `{"username":"jdoe"}`,
+			search: func(context.Context, *model.User, string) (*model.User, error) {
+				return &model.User{UserID: "auth0|jdoe"}, nil
+			},
+			read: func(context.Context, *model.User) (*model.User, error) {
+				return &model.User{UserID: "auth0|jdoe", Username: "another"}, nil
+			},
+			wantReply: replyUserNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &signInBlockReader{mockUserServiceReader: accountReader(t, nil)}
+			if tt.search != nil {
+				reader.searchUserFunc = tt.search
+			}
+			reader.getUserFunc = tt.read
+			reader.signInBlocked = func(context.Context, *model.User) (bool, error) {
+				t.Error("the blocks must not be asked for")
+				return false, nil
+			}
+			handler := newAccountHandler(t, WithUserAccountReaderForMessageHandler(reader))
+			if tt.noToken {
+				handler.userAccountLimiter.full = time.Now().Add(time.Hour)
+			}
+
+			require.Equal(t, tt.wantReply, readUserAccount(t, handler, tt.body))
+			require.Zero(t, reader.asked)
+		})
+	}
+}
+
+// A backend with no such state has a reader that cannot be asked: Authelia and
+// the mock. The field is then absent, and nothing is logged about it.
+func TestGetUserAccount_SignInBlockedOmittedWhenBackendHasNone(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	for name, opt := range map[string]MessageHandlerOrchestratorOption{
+		"the shared reader": WithUserReaderForMessageHandler(accountReader(t, databaseLoginUser(false))),
+		"an account reader": WithUserAccountReaderForMessageHandler(accountReader(t, databaseLoginUser(false))),
+		"a blocked account": WithUserReaderForMessageHandler(accountReader(t, databaseLoginUser(true))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			reply := readUserAccount(t, newAccountHandler(t, opt), `{"user_id":"sub-1"}`)
+
+			accountData(t, reply)
+			require.NotContains(t, reply, "sign_in_blocked")
+		})
+	}
+	require.NotContains(t, logs.String(), "sign-in block")
+}
+
+// The blocks request runs inside the deadline of the read. When the identity
+// provider reads the account and then never answers about its blocks, the
+// reply is the account, without the field, when the deadline passes.
+func TestUserAccountLookup_SignInBlocksNeverAnswered(t *testing.T) {
+	var deadlines []time.Time
+	reader := &signInBlockReader{mockUserServiceReader: accountReader(t, nil)}
+	reader.getUserFunc = func(ctx context.Context, _ *model.User) (*model.User, error) {
+		deadline, _ := ctx.Deadline()
+		deadlines = append(deadlines, deadline)
+		return databaseLoginUser(false), nil
+	}
+	reader.signInBlocked = func(ctx context.Context, _ *model.User) (bool, error) {
+		deadline, _ := ctx.Deadline()
+		deadlines = append(deadlines, deadline)
+		<-ctx.Done()
+		return false, errors.NewUnexpected("failed to read sign-in blocks", ctx.Err())
+	}
+	handler := newAccountHandler(t, WithUserAccountReaderForMessageHandler(reader))
+	handler.userAccountTimeout = 40 * time.Millisecond
+
+	start := time.Now()
+	reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
+
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond)
+	require.Equal(t, "jdoe", accountData(t, reply).Username)
+	require.Len(t, accountData(t, reply).Emails, 2)
+	require.NotContains(t, reply, "sign_in_blocked")
+	require.Equal(t, 1, reader.asked)
+	// One deadline for the whole request: the blocks request gets what the read left.
+	require.Len(t, deadlines, 2)
+	require.Equal(t, deadlines[0], deadlines[1])
+	require.WithinDuration(t, start.Add(40*time.Millisecond), deadlines[1], 15*time.Millisecond)
+}
+
 // A backend can serve the account read through a reader of its own, which then
 // takes the place of the shared one.
 func TestGetUserAccount_UsesTheAccountReader(t *testing.T) {

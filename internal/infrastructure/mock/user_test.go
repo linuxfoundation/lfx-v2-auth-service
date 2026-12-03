@@ -12,6 +12,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/converters"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
@@ -885,5 +887,33 @@ func TestUserWriter_UpdateUser_Rejected(t *testing.T) {
 	}
 	if *writer.users["auth0|u1"].UserMetadata.Name != "Jane Doe" {
 		t.Error("UpdateUser() must not modify the stored user")
+	}
+}
+
+// accountReadMessage is a request on the account read subject.
+type accountReadMessage struct{ data string }
+
+func (m accountReadMessage) Subject() string      { return constants.UserAccountReadSubject }
+func (m accountReadMessage) Data() []byte         { return []byte(m.data) }
+func (m accountReadMessage) Respond([]byte) error { return nil }
+
+// The mock records no block of sign-in after failed attempts, so its reader
+// cannot be asked for one and its account read leaves sign_in_blocked out:
+// an absent field is "not known", never "not blocked".
+func TestUserAccountRead_NoSignInBlocked(t *testing.T) {
+	ctx := context.Background()
+	reader := NewUserReaderWriter(ctx)
+
+	_, canSay := reader.(port.UserSignInBlockReader)
+	require.False(t, canSay)
+
+	handler := service.NewMessageHandlerOrchestrator(service.WithUserReaderForMessageHandler(reader))
+	for _, body := range []string{`{"user_id":"auth0|zephyr001"}`, `{"username":"zephyr.stormwind"}`} {
+		reply, err := handler.GetUserAccount(ctx, accountReadMessage{data: body})
+
+		require.NoError(t, err)
+		require.Contains(t, string(reply), `"success":true`)
+		require.Contains(t, string(reply), `"username":"zephyr.stormwind"`)
+		require.NotContains(t, string(reply), "sign_in_blocked")
 	}
 }
