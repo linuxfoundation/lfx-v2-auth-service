@@ -646,6 +646,34 @@ func TestSearchAccounts_SubjectReplies(t *testing.T) {
 	}
 }
 
+// The account search returns usernames and names only, also for an account
+// whose profile holds an organization, a job title and a country, and asks
+// the identity provider for no profile field.
+func TestSearchAccounts_ReturnsNoProfileField(t *testing.T) {
+	api := &fakeManagementAPI{body: `[{"user_id":"auth0|jdoe","username":"jdoe","name":"Joan Doe",` +
+		`"identities":[{"connection":"Username-Password-Authentication","user_id":"jdoe"}],` +
+		`"user_metadata":{"name":"Joan Doe","organization":"Example Corp","job_title":"Engineer","country":"Spain"}}]`}
+	accounts, _ := newTestAccountSearch(api, &recordingAuthorizer{})
+	handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountSearcherForMessageHandler(accounts))
+
+	reply, err := handler.SearchUserAccounts(context.Background(), searchMessage{data: `{"query":"joan doe"}`})
+
+	if err != nil {
+		t.Fatalf("handler must reply, not return an error: %v", err)
+	}
+	if want := `{"success":true,"users":[{"username":"jdoe","name":"Joan Doe"}]}`; string(reply) != want {
+		t.Fatalf("reply = %s, want %s", reply, want)
+	}
+	if api.count() == 0 {
+		t.Fatal("the fixture must reach Auth0 for the test to mean anything")
+	}
+	for _, req := range api.requests {
+		if fields := req.URL.Query().Get("fields"); fields != "user_id,username,name,given_name,family_name,identities" {
+			t.Fatalf("fields = %q: the account search must ask for no profile field", fields)
+		}
+	}
+}
+
 // TestQuoteLuceneValue pins the quoted form of an exact value: only the
 // backslash and the quote are escaped, and every other character stays as it
 // is, query operators and spaces included.
