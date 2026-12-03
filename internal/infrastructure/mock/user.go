@@ -64,8 +64,6 @@ func loadUsersFromYAML(ctx context.Context) ([]*model.User, error) {
 
 // GetUser fetches a user from the in-memory mock store by user_id.
 func (u *userWriter) GetUser(ctx context.Context, user *model.User) (*model.User, error) {
-	slog.InfoContext(ctx, "mock: getting user", "user", user)
-
 	// For mock implementation, we'll use user_id, sub, username, or primary email as key
 	key := user.UserID
 	if key == "" {
@@ -77,6 +75,9 @@ func (u *userWriter) GetUser(ctx context.Context, user *model.User) (*model.User
 	if key == "" {
 		key = user.PrimaryEmail
 	}
+
+	// The key only: a caller can pass a whole record, which holds the profile.
+	slog.InfoContext(ctx, "mock: getting user", "key", key)
 
 	if key == "" {
 		return nil, fmt.Errorf("mock: user identifier (user_id, sub, username, or primary email) is required")

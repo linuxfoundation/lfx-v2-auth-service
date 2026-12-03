@@ -20,8 +20,8 @@ strings from `pkg/api`.
 
 ## Account Read
 
-Returns one account's LFID username, display name, emails, linked logins and administrator block, and whether
-sign-in to it is blocked after failed sign-in attempts.
+Returns one account's LFID username, display name, organization, job title, country, emails, linked logins and
+administrator block, and whether sign-in to it is blocked after failed sign-in attempts.
 
 **Subject:** `lfx.auth-service.user_account.read`
 **Pattern:** Request/Reply
@@ -57,6 +57,9 @@ read as what it is.
   "data": {
     "username": "jdoe",
     "name": "Jo Doe",
+    "organization": "Example Corp",
+    "job_title": "Engineer",
+    "country": "Spain",
     "blocked": false,
     "sign_in_blocked": false,
     "emails": [
@@ -75,6 +78,9 @@ read as what it is.
 | --- | --- |
 | `username` | The LFID username: the ID of the identity on the `Username-Password-Authentication` connection. When the record has no such identity, the record's own username, unless the record's primary login is one of its other identities (the record's username is then that login's, not an LFID). Omitted when empty |
 | `name` | The display name from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `name`. A login's own display name is never returned. Omitted when empty |
+| `organization` | The organization from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `organization`, without surrounding white space. Omitted when empty |
+| `job_title` | The job title from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `job_title`, without surrounding white space. Omitted when empty |
+| `country` | The country from the account's profile: the value [`user_metadata.read`](user_metadata.md) returns as `country`, without surrounding white space. It is in the form the profile holds: the service maps it to no code and no standard name. Omitted when empty |
 | `blocked` | `true` when an administrator has blocked the account at the identity provider. It says nothing about a block after failed sign-ins, which is `sign_in_blocked`. Omitted with Authelia and the mock, which have no such state |
 | `sign_in_blocked` | `true` when the identity provider holds at least one brute-force protection block for the account: sign-in is blocked after failed sign-in attempts. `false` when it holds none. Such a block is for a login identifier of the account and usually for one IP address, so the person may still be able to sign in from another address. The field does not tell that case from a block of sign-in from every address, which a provider set to lock accounts makes: read `true` as "sign-in is blocked from at least one address". It is not an administrator's block, which is `blocked`. **Omitted when not known:** with Authelia and the mock, which have no such state, and when the identity provider could not be asked (see [Read Notes](#read-notes)). A missing field never means `false` |
 | `emails` | The addresses [`user_emails.read`](user_emails.md) returns: first the primary email, with `primary: true`, then each identity on the `email` connection. Never `null` |
@@ -86,6 +92,11 @@ read as what it is.
 A social login's own profile email is not an email of the account and is not listed. The reply holds no user ID, no
 identity ID and no connection name, and nothing of a block of sign-in but that there is one: no IP address, no login
 identifier and no count.
+
+`organization`, `job_title` and `country` are what the person entered in their profile. Nothing verifies them, and
+each can be empty or out of date. A value that is only white space counts as empty. Beside these three and `name`,
+this subject returns no profile field: no address, city, state or province, postal code, phone number, organization
+domain, given or family name, picture, time zone, T-shirt size, biography or skills, whatever the record holds.
 
 **Error Replies** (the complete list):
 
@@ -120,15 +131,16 @@ nats request lfx.auth-service.user_account.read '{"user_id":"auth0|jdoe"}'
   deadline passes, the reply is still the account, without `sign_in_blocked`: it never fails the read.
 - The service logs one record per request: which field was used, the outcome, and the number of identities on the
   record. A blocks request that failed adds one warning with the kind of failure (a status code, a time-out) and
-  nothing of the account or of a block. The reply, emails and handles are not logged, nor is anything of a block, and
-  the requests to the identity provider record no span, since their URL holds the identifier. With Auth0, a username
-  or a user ID appears only redacted, at debug level and in the HTTP client's record of a request that got no answer.
-  The mock backend, which is for local use with synthetic accounts, holds the identifier it is asked for in its own
-  log lines.
+  nothing of the account or of a block. The reply, emails, handles and profile values are not logged, nor is anything
+  of a block, and the requests to the identity provider record no span, since their URL holds the identifier. With
+  Auth0, a username or a user ID appears only redacted, at debug level and in the HTTP client's record of a request
+  that got no answer. The mock backend, which is for local use with synthetic accounts, holds the identifier it is
+  asked for in its own log lines.
 - A read makes at most three requests to the identity provider, with the service's own credentials: a search for the
   username, sent as a quoted exact value so that no character of it is read as query syntax, a read of the record by
   ID, and a read of its blocks of sign-in. A read by `user_id` makes the last two. Each is sent once: this subject
-  does not retry a failed or throttled request, and does not follow a redirect, which it takes for a failure.
+  does not retry a failed or throttled request, and does not follow a redirect, which it takes for a failure. The
+  organization, the job title and the country come from the record and add no request.
 
 ---
 
