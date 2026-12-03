@@ -55,6 +55,22 @@ type UserAccount struct {
 	// lfx.auth-service.user_metadata.read returns as name. It is omitted when
 	// empty.
 	Name string `json:"name,omitempty"`
+	// Organization is the organization from the account's profile, the value
+	// lfx.auth-service.user_metadata.read returns as organization, without
+	// surrounding white space. The person entered it: nothing verifies it. It
+	// is omitted when empty.
+	Organization string `json:"organization,omitempty"`
+	// JobTitle is the job title from the account's profile, the value
+	// lfx.auth-service.user_metadata.read returns as job_title, without
+	// surrounding white space. The person entered it: nothing verifies it. It
+	// is omitted when empty.
+	JobTitle string `json:"job_title,omitempty"`
+	// Country is the country from the account's profile, the value
+	// lfx.auth-service.user_metadata.read returns as country, without
+	// surrounding white space. It is in the form the profile holds: the
+	// service maps it to no code and no standard name. The person entered it:
+	// nothing verifies it. It is omitted when empty.
+	Country string `json:"country,omitempty"`
 	// Blocked says whether an administrator has blocked the account. It is
 	// nil, and omitted, when the identity provider has no such state.
 	Blocked *bool `json:"blocked,omitempty"`

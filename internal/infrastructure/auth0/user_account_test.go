@@ -235,6 +235,71 @@ func TestUserAccountReader_UsernameSearch(t *testing.T) {
 	}
 }
 
+// The organization, the job title and the country come from the record the
+// account read already fetches: of an Auth0 record whose profile holds every
+// field, the reply carries those three and the name, and the read makes no
+// more requests than before.
+func TestUserAccountReader_ProfileFields(t *testing.T) {
+	const (
+		searchPath = "/api/v2/users"
+		readPath   = "/api/v2/users/auth0|jdoe"
+		record     = `{"user_id":"auth0|jdoe","name":"root-name-marker","email":"jdoe@example.test","email_verified":true,` +
+			`"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe"}],` +
+			`"user_metadata":{"name":"Jo Doe","given_name":"given-marker","family_name":"family-marker",` +
+			`"picture":"https://example.test/picture-marker","zoneinfo":"zone-marker",` +
+			`"job_title":"Engineer","organization":"Example Corp","organization_domain":"domain-marker.example.test",` +
+			`"country":"Spain","state_province":"state-marker","city":"city-marker","address":"address-marker",` +
+			`"postal_code":"postal-marker","phone_number":"phone-marker","t_shirt_size":"shirt-marker",` +
+			`"bio":"bio-marker","skills":"skills-marker"}}`
+		want = `{"success":true,"data":{"username":"jdoe","name":"Jo Doe",` +
+			`"organization":"Example Corp","job_title":"Engineer","country":"Spain","blocked":false,` +
+			`"emails":[{"email":"jdoe@example.test","primary":true,"verified":true}],"logins":[]}}`
+	)
+
+	// What user_metadata.read sends as data for this record: the profile as
+	// the adapter maps it.
+	var auth0User Auth0User
+	require.NoError(t, json.Unmarshal([]byte(record), &auth0User))
+	metadataJSON, err := json.Marshal(auth0User.ToUser().UserMetadata)
+	require.NoError(t, err)
+	var metadata map[string]string
+	require.NoError(t, json.Unmarshal(metadataJSON, &metadata))
+	require.Len(t, metadata, 17, "the fixture must set every field of the profile")
+
+	tests := []struct {
+		body         string
+		wantRequests []string
+	}{
+		{body: `{"user_id":"auth0|jdoe"}`, wantRequests: []string{readPath}},
+		{body: `{"username":"jdoe"}`, wantRequests: []string{searchPath, readPath}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.body, func(t *testing.T) {
+			api := &scriptedAPI{scripts: map[string][]scriptedAnswer{
+				searchPath: {{status: http.StatusOK, body: "[" + record + "]"}},
+				readPath:   {{status: http.StatusOK, body: record}},
+			}}
+			reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api)
+			handler := service.NewMessageHandlerOrchestrator(service.WithUserAccountReaderForMessageHandler(reader))
+
+			reply, err := handler.GetUserAccount(context.Background(), accountMessage{data: tt.body})
+
+			require.NoError(t, err)
+			assert.JSONEq(t, want, string(reply))
+			assert.NotContains(t, string(reply), "-marker")
+			assert.Equal(t, tt.wantRequests, api.requests)
+
+			var account struct {
+				Data map[string]json.RawMessage `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(reply, &account))
+			for _, key := range []string{"organization", "job_title", "country"} {
+				assert.JSONEq(t, `"`+metadata[key]+`"`, string(account.Data[key]), key)
+			}
+		})
+	}
+}
+
 // stalledTokenSource is a token endpoint that does not answer until released,
 // and then fails. It counts the fetches it was asked for.
 type stalledTokenSource struct {
@@ -320,8 +385,9 @@ func TestUserAccountLookup_StalledTokenFetch(t *testing.T) {
 }
 
 // On the Auth0 path, with logging at debug, no log line holds the username,
-// the user ID, a handle or an email of an account that is read, found or not,
-// and no request to Auth0 records a span: its URL holds the identifier.
+// the user ID, a handle, an email, the organization, the job title or the
+// country of an account that is read, found or not, and no request to Auth0
+// records a span: its URL holds the identifier.
 func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
@@ -333,10 +399,11 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 
 	record := `{"user_id":"auth0|id.unique-marker","email":"mail-marker@example.test","identities":[` +
 		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"jdoe unique-marker"},` +
-		`{"connection":"github","provider":"github","user_id":4242,"profileData":{"nickname":"handle-marker"}}]}`
+		`{"connection":"github","provider":"github","user_id":4242,"profileData":{"nickname":"handle-marker"}}],` +
+		`"user_metadata":{"organization":"organization-marker","job_title":"title-marker","country":"country-marker"}}`
 	api := &scriptedAPI{scripts: map[string][]scriptedAnswer{
 		"/api/v2/users":                        {{status: http.StatusOK, body: "[" + record + "]"}, {status: http.StatusOK, body: "[]"}},
-		"/api/v2/users/auth0|id.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|id.unique-marker"}`}},
+		"/api/v2/users/auth0|id.unique-marker": {{status: http.StatusOK, body: record}, {status: http.StatusOK, body: record}, {status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests for auth0|id.unique-marker"}`}},
 	}}
 	reader := newUserAccountReader("test-tenant.auth0.com", searchTokenSource{token: "m2m-token"}, api,
 		otelhttp.WithTracerProvider(provider))
@@ -344,6 +411,7 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 
 	for _, tt := range []struct{ body, want string }{
 		{`{"username":"jdoe unique-marker"}`, `"handle":"handle-marker"`},
+		{`{"user_id":"auth0|id.unique-marker"}`, `"organization":"organization-marker","job_title":"title-marker","country":"country-marker"`},
 		{`{"username":"jdoe unique-marker"}`, `"error":"user not found"`},
 		{`{"user_id":"auth0|id.unique-marker"}`, `"error":"user account read is unavailable"`},
 		{`{"user_id":"auth0|missing.unique-marker"}`, `"error":"user not found"`},
@@ -354,11 +422,11 @@ func TestUserAccountReader_LogsNoIdentifier(t *testing.T) {
 	}
 
 	got := logs.String()
-	for _, absent := range []string{"unique-marker", "handle-marker", "mail-marker"} {
+	for _, absent := range []string{"unique-marker", "handle-marker", "mail-marker", "organization-marker", "title-marker", "country-marker"} {
 		assert.NotContains(t, got, absent)
 	}
 	assert.Contains(t, got, `"outcome":"found"`)
 
-	assert.Len(t, api.requests, 5, "the fixture must reach Auth0 for the test to mean anything")
+	assert.Len(t, api.requests, 6, "the fixture must reach Auth0 for the test to mean anything")
 	assert.Empty(t, recorder.Ended())
 }

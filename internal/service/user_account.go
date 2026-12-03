@@ -194,8 +194,9 @@ func isUserAccountUsername(s string) bool {
 }
 
 // GetUserAccount handles lfx.auth-service.user_account.read: one account's LF
-// username, display name, emails, linked logins and administrator block, for a
-// trusted internal service that names the account by user ID or LF username.
+// username, display name, organization, job title, country, emails, linked
+// logins and administrator block, for a trusted internal service that names
+// the account by user ID or LF username.
 //
 // No token is read or verified: the bus carries no caller identity, so the
 // calling service authorizes the person. A failure replies one of three fixed
@@ -291,16 +292,34 @@ func toUserAccount(user *model.User) *api.UserAccount {
 		Emails:   userAccountEmails(user),
 		Logins:   userAccountLogins(user),
 	}
-	// The profile's name, as user_metadata.read returns it: a login's own
-	// display name is never used.
-	if user.UserMetadata != nil && user.UserMetadata.Name != nil {
-		account.Name = *user.UserMetadata.Name
+	if profile := user.UserMetadata; profile != nil {
+		// The profile's name, as user_metadata.read returns it: a login's own
+		// display name is never used.
+		if profile.Name != nil {
+			account.Name = *profile.Name
+		}
+		// The only other profile fields of the reply: every other one stays
+		// out, whatever the record holds.
+		account.Organization = userAccountProfileValue(profile.Organization)
+		account.JobTitle = userAccountProfileValue(profile.JobTitle)
+		account.Country = userAccountProfileValue(profile.Country)
 	}
 	if user.Blocked != nil {
 		blocked := *user.Blocked
 		account.Blocked = &blocked
 	}
 	return account
+}
+
+// userAccountProfileValue returns a value of the account's profile as the
+// account read sends it: what user_metadata.read returns, without surrounding
+// white space, and empty when the profile has none. The value is what the
+// person entered: its case and its form are kept.
+func userAccountProfileValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 // userAccountUsername returns the LF username: the ID of the identity on the

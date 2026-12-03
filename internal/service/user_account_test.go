@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,30 @@ func accountData(t *testing.T, reply string) api.UserAccount {
 	require.True(t, response.Success, "reply: %s", reply)
 	require.NotNil(t, response.Data, "reply: %s", reply)
 	return *response.Data
+}
+
+// rawAccountData returns the reply's data as the keys and values that were
+// sent, so a test can tell an omitted key from an empty value.
+func rawAccountData(t *testing.T, reply string) map[string]json.RawMessage {
+	t.Helper()
+	var response struct {
+		Success bool                       `json:"success"`
+		Data    map[string]json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(reply), &response))
+	require.True(t, response.Success, "reply: %s", reply)
+	require.NotNil(t, response.Data, "reply: %s", reply)
+	return response.Data
+}
+
+// profileUser is databaseLoginUser with an organization, a job title and a
+// country in its profile.
+func profileUser() *model.User {
+	user := databaseLoginUser(false)
+	user.UserMetadata.Organization = converters.StringPtr("Example Corp")
+	user.UserMetadata.JobTitle = converters.StringPtr("Engineer")
+	user.UserMetadata.Country = converters.StringPtr("Spain")
+	return user
 }
 
 func TestGetUserAccount_ByUserID_PrimaryDatabaseLogin(t *testing.T) {
@@ -367,6 +392,11 @@ func TestGetUserAccount_LogsNoIdentifier(t *testing.T) {
 	record := &model.User{
 		UserID:       "auth0|jdoe.unique-marker",
 		PrimaryEmail: "mail-marker@example.test",
+		UserMetadata: &model.UserMetadata{
+			Organization: converters.StringPtr("organization-marker"),
+			JobTitle:     converters.StringPtr("title-marker"),
+			Country:      converters.StringPtr("country-marker"),
+		},
 		Identities: []model.Identity{
 			{Provider: "auth0", IdentityID: "jdoe.unique-marker", Connection: "Username-Password-Authentication"},
 			{Provider: "github", IdentityID: "4242", Connection: "github", Nickname: "handle-marker"},
@@ -379,7 +409,9 @@ func TestGetUserAccount_LogsNoIdentifier(t *testing.T) {
 	handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
 
 	found := readUserAccount(t, handler, `{"username":"jdoe.unique-marker"}`)
-	require.Contains(t, found, "handle-marker")
+	for _, sent := range []string{"handle-marker", "organization-marker", "title-marker", "country-marker"} {
+		require.Contains(t, found, sent)
+	}
 
 	reader.searchUserFunc = func(context.Context, *model.User, string) (*model.User, error) {
 		return nil, errors.NewUnexpected("failed to search user", fmt.Errorf("upstream returned status 503"))
@@ -387,7 +419,7 @@ func TestGetUserAccount_LogsNoIdentifier(t *testing.T) {
 	require.Equal(t, replyReadUnavailable, readUserAccount(t, handler, `{"username":"jdoe.unique-marker"}`))
 
 	got := logs.String()
-	for _, absent := range []string{"jdoe.unique-marker", "handle-marker", "mail-marker"} {
+	for _, absent := range []string{"jdoe.unique-marker", "handle-marker", "mail-marker", "organization-marker", "title-marker", "country-marker"} {
 		require.NotContains(t, got, absent)
 	}
 	require.Contains(t, got, `"level":"INFO","msg":"user account read","by":"username","outcome":"found","identities":2`)
@@ -626,6 +658,182 @@ func TestGetUserAccount_EmailsMatchUserEmailsRead(t *testing.T) {
 
 	require.Len(t, fromAccount, 3)
 	require.Equal(t, fromUserEmails, fromAccount)
+}
+
+// The reply carries the organization, the job title and the country of the
+// account's profile.
+func TestGetUserAccount_ProfileFields(t *testing.T) {
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, profileUser())))
+
+	reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
+
+	require.JSONEq(t, `{"success":true,"data":{"username":"jdoe","name":"Jo Doe",`+
+		`"organization":"Example Corp","job_title":"Engineer","country":"Spain","blocked":false,`+
+		`"emails":[{"email":"jdoe@example.test","primary":true,"verified":true},`+
+		`{"email":"j.doe@example.test","primary":false,"verified":false}],`+
+		`"logins":[{"provider":"github","handle":"jdoe-gh"}]}}`, reply)
+}
+
+// A profile value that is missing, empty or only white space sends no key, and
+// a value is sent without the white space around it.
+func TestGetUserAccount_ProfileFieldsOmittedWhenBlank(t *testing.T) {
+	fields := map[string]func(*model.UserMetadata, *string){
+		"organization": func(metadata *model.UserMetadata, value *string) { metadata.Organization = value },
+		"job_title":    func(metadata *model.UserMetadata, value *string) { metadata.JobTitle = value },
+		"country":      func(metadata *model.UserMetadata, value *string) { metadata.Country = value },
+	}
+	read := func(t *testing.T, set func(*model.UserMetadata, *string), value *string) (string, map[string]json.RawMessage) {
+		t.Helper()
+		user := databaseLoginUser(false)
+		set(user.UserMetadata, value)
+		handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, user)))
+		reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
+		return reply, rawAccountData(t, reply)
+	}
+
+	blanks := map[string]*string{
+		"is nil":                   nil,
+		"is empty":                 converters.StringPtr(""),
+		"is spaces":                converters.StringPtr("   "),
+		"is tabs and line breaks":  converters.StringPtr("\t\r\n"),
+		"is a no-break space only": converters.StringPtr("\u00a0"),
+	}
+	for key, set := range fields {
+		for name, blank := range blanks {
+			t.Run(key+" "+name, func(t *testing.T) {
+				reply, data := read(t, set, blank)
+
+				require.NotContains(t, data, key)
+				for other := range fields {
+					require.NotContains(t, reply, `"`+other+`"`)
+				}
+			})
+		}
+
+		t.Run(key+" has white space around it", func(t *testing.T) {
+			_, data := read(t, set, converters.StringPtr("\t Example  Corp \n"))
+
+			// Only the white space around the value goes: the rest is kept.
+			require.JSONEq(t, `"Example  Corp"`, string(data[key]))
+			for other := range fields {
+				if other != key {
+					require.NotContains(t, data, other)
+				}
+			}
+		})
+	}
+
+	t.Run("no profile at all", func(t *testing.T) {
+		user := databaseLoginUser(false)
+		user.UserMetadata = nil
+		handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, user)))
+
+		data := rawAccountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+
+		for key := range fields {
+			require.NotContains(t, data, key)
+		}
+	})
+}
+
+// Of the profile, the reply holds the name, the organization, the job title
+// and the country, and nothing else, whatever the record holds.
+func TestGetUserAccount_ReturnsNoOtherProfileField(t *testing.T) {
+	// Every field of the profile gets a value of its own, by reflection, so
+	// that a field added to the profile later is covered without a change here.
+	metadata := &model.UserMetadata{}
+	markers := map[string]string{}
+	fields := reflect.ValueOf(metadata).Elem()
+	for i := range fields.NumField() {
+		name, _, _ := strings.Cut(fields.Type().Field(i).Tag.Get("json"), ",")
+		value, ok := fields.Field(i).Addr().Interface().(**string)
+		require.True(t, ok, "profile field %q is not a *string: give it a value here", name)
+		markers[name] = name + "-profile-marker"
+		*value = converters.StringPtr(markers[name])
+	}
+	for _, name := range []string{
+		"picture", "zoneinfo", "name", "given_name", "family_name", "job_title", "organization",
+		"organization_domain", "country", "state_province", "city", "address", "postal_code",
+		"phone_number", "t_shirt_size", "bio", "skills",
+	} {
+		require.Contains(t, markers, name)
+	}
+
+	user := databaseLoginUser(true)
+	user.UserMetadata = metadata
+	handler := newAccountHandler(t, WithUserReaderForMessageHandler(accountReader(t, user)))
+
+	reply := readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`)
+
+	data := rawAccountData(t, reply)
+	allowed := []string{"username", "name", "organization", "job_title", "country", "blocked", "emails", "logins"}
+	for key := range data {
+		require.Contains(t, allowed, key)
+	}
+	returned := map[string]bool{"name": true, "organization": true, "job_title": true, "country": true}
+	for name, marker := range markers {
+		if returned[name] {
+			require.JSONEq(t, `"`+marker+`"`, string(data[name]))
+			continue
+		}
+		require.NotContains(t, reply, marker)
+	}
+}
+
+// The organization, the job title and the country of the account read are
+// those user_metadata.read returns for the same record, without the white
+// space around them: user_metadata.read returns a value as it is stored.
+func TestGetUserAccount_ProfileFieldsMatchUserMetadataRead(t *testing.T) {
+	type profile struct {
+		Organization string `json:"organization"`
+		JobTitle     string `json:"job_title"`
+		Country      string `json:"country"`
+	}
+	tests := []struct {
+		name   string
+		stored profile
+	}{
+		{name: "values as they are", stored: profile{Organization: "Example Corp", JobTitle: "Engineer", Country: "Spain"}},
+		{name: "values stored with white space around them", stored: profile{Organization: "  Example Corp ", JobTitle: "\tEngineer", Country: "Spain\n"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &mockUserServiceReader{
+				getUserFunc: func(context.Context, *model.User) (*model.User, error) {
+					user := databaseLoginUser(false)
+					user.UserMetadata.Organization = converters.StringPtr(tt.stored.Organization)
+					user.UserMetadata.JobTitle = converters.StringPtr(tt.stored.JobTitle)
+					user.UserMetadata.Country = converters.StringPtr(tt.stored.Country)
+					return user, nil
+				},
+			}
+			handler := newAccountHandler(t, WithUserReaderForMessageHandler(reader))
+
+			metadataReply, err := handler.GetUserMetadata(context.Background(), &mockTransportMessenger{data: []byte("auth0|jdoe")})
+			require.NoError(t, err)
+			var userMetadata struct {
+				Success bool    `json:"success"`
+				Data    profile `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(metadataReply, &userMetadata))
+			require.True(t, userMetadata.Success, "reply: %s", metadataReply)
+			require.Equal(t, tt.stored, userMetadata.Data)
+
+			account := accountData(t, readUserAccount(t, handler, `{"user_id":"auth0|jdoe"}`))
+
+			require.Equal(t,
+				profile{
+					Organization: strings.TrimSpace(userMetadata.Data.Organization),
+					JobTitle:     strings.TrimSpace(userMetadata.Data.JobTitle),
+					Country:      strings.TrimSpace(userMetadata.Data.Country),
+				},
+				profile{Organization: account.Organization, JobTitle: account.JobTitle, Country: account.Country},
+			)
+			require.Equal(t, profile{Organization: "Example Corp", JobTitle: "Engineer", Country: "Spain"},
+				profile{Organization: account.Organization, JobTitle: account.JobTitle, Country: account.Country})
+		})
+	}
 }
 
 // mockAccountSearcher is a mock implementation of port.UserAccountSearcher.
