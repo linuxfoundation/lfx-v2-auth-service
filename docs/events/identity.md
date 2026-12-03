@@ -27,10 +27,11 @@ construction.**
 - Events for a user are published in the order the changes happened in the
   identity provider. The identity provider reports the user's full state
   with each change, and events are derived by comparing that state with the
-  last state seen. If reports arrive out of order, the newer report already
-  produced the events for every change it includes, so the older report is
-  skipped and no change is lost. No event is published for a user after its
-  `user_deleted` or `user_merged`.
+  last state seen. If reports arrive out of order, the older report is
+  skipped; events reflect the net change between the states seen, so a
+  change that was reverted before its report was processed may not be
+  published. Consumers always end up with the user's current state. No
+  event is published for a user after its `user_deleted` or `user_merged`.
 - A change is published once, whether it was made through an auth service
   RPC or directly in the identity provider.
 - Consumers are NACK `Consumer` resources defined in the consuming service's
