@@ -1,0 +1,108 @@
+# Identity Events
+
+This document is the contract for the durable user-change events that the
+auth service publishes under `lfx-events.identity.>`. Subject naming follows
+the platform
+[NATS subject conventions](https://github.com/linuxfoundation/lfx-v2-helm/blob/main/docs/nats-subject-conventions.md).
+
+**Update this document in the same PR as any change to identity event
+construction.**
+
+---
+
+## Delivery
+
+- Only the auth service publishes under `lfx-events.identity.>`.
+- Events are published to the `identity_events` JetStream stream, which binds
+  `lfx-events.identity.>` and is defined in this service's Helm chart
+  (`nats.stream_identity_events`).
+- The stream keeps every event for 7 days, whether or not it has been
+  consumed, so a consumer that is created or resumed late still receives
+  the events published in between. It is stored at 3 replicas.
+- Each event is published with a `Nats-Msg-Id` header holding a UUID that is
+  assigned once per event, so JetStream drops a duplicate publish within the
+  stream's duplicate window. The header is the event's idempotency key.
+- Events for a user are published in the order the changes happened in the
+  identity provider. A change older than one already published for the
+  user is not published.
+- A change is published once, whether it was made through an auth service
+  RPC or directly in the identity provider.
+- Consumers are NACK `Consumer` resources defined in the consuming service's
+  chart, each filtered to the events that service handles.
+
+## Envelope
+
+Every event has the same envelope. Event-specific fields are in `data`.
+
+```json
+{
+  "occurred_at": "2026-12-02T23:10:49Z",
+  "user": {
+    "sub": "auth0|123456789",
+    "username": "john.doe"
+  },
+  "data": {}
+}
+```
+
+- `occurred_at` (string, required): when the change happened, in RFC 3339
+  UTC.
+- `user.sub` (string, required): the user's subject identifier (Auth0 `sub`,
+  or the Authelia UUID in local development).
+- `user.username` (string, required): the user's LFID username.
+- `data` (object, required): the event-specific fields below. It is an empty
+  object for events that have none.
+
+## Events
+
+| Subject | `data` fields |
+|---|---|
+| `lfx-events.identity.email_added` | `email` |
+| `lfx-events.identity.email_removed` | `email` |
+| `lfx-events.identity.primary_email_changed` | `old_email`, `new_email` |
+| `lfx-events.identity.meeting_email_changed` | `old_email`, `new_email` |
+| `lfx-events.identity.identity_linked` | `provider`, `identity_id` |
+| `lfx-events.identity.identity_unlinked` | `provider`, `identity_id` |
+| `lfx-events.identity.profile_updated` | `changed_fields` |
+| `lfx-events.identity.user_merged` | `merged_user` |
+| `lfx-events.identity.user_deleted` | — |
+
+- `email`, `old_email`, `new_email` (string): email addresses, lowercased.
+  - `email_added` and `primary_email_changed` are published only for
+    verified addresses.
+  - In `meeting_email_changed`, `new_email` is an empty string when the
+    meeting-invitation address is reset to the default.
+- `provider` (string): the identity provider connection, such as `github`
+  or `google-oauth2`.
+- `identity_id` (string): the user's ID at that provider.
+- `changed_fields` (array of string): the profile fields that changed, such
+  as `name` or `picture`. Values are not included; consumers read the
+  current profile through the auth service.
+- `merged_user` (object): `sub` and `username` of the account merged into
+  `user`. `user` (in the envelope, not `data`) is the surviving account.
+  When an account is deleted because it was merged into another, the auth
+  service publishes `user_merged` instead of `user_deleted`.
+
+## Consumer rules
+
+1. **Ordering:** consumers process events per user in stream order and must
+   not apply two events for the same user concurrently.
+2. **Idempotency:** consumers dedupe on the `Nats-Msg-Id` header, and
+   applying an event twice must leave the same state.
+3. **Trusted emails:** consumers must treat addresses in `email_added` and
+   `primary_email_changed` as verified.
+4. **Single primary:** a consumer of `primary_email_changed` promotes the new
+   row and demotes the old row in one write. It inserts the new address as
+   primary if it does not exist, and leaves exactly one primary if it finds
+   zero or several.
+5. **Meeting email:** removing the address that receives meeting invitations
+   publishes `email_removed` and then `meeting_email_changed` with an empty
+   `new_email`.
+
+## Replaced subjects
+
+| Subject | Replacement |
+|---|---|
+| `lfx.user-email.changed` | `email_added`, `email_removed`, `primary_email_changed` |
+| `lfx.user_profile.updated` | `profile_updated` |
+| `lfx.v1-sync-helper.user.deleted` | `user_deleted` |
