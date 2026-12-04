@@ -13,8 +13,10 @@ Other services ask it about users over NATS request/reply instead of calling
 the identity provider directly. In deployed environments the identity
 provider is Auth0; in local development it is Authelia.
 
-Auth0 is the source of truth for user accounts. Everything the auth service
-stores about users is derived from Auth0 and can be rebuilt from it.
+Auth0 is the source of truth for user accounts. Current user data in the
+auth service is derived from Auth0 and can be rebuilt from it. Tombstones
+(including merge links) and unpublished outbox rows cannot, so the database is
+backed up like any other.
 
 ## System context
 
@@ -103,7 +105,7 @@ sequenceDiagram
     C->>DB: Upsert user row
     C->>DB: Insert one outbox row per detected change
     C->>DB: COMMIT
-    R->>DB: Read pending outbox rows
+    R->>DB: Read pending outbox rows in write order
     R->>JS: Publish with Nats-Msg-Id
     R->>DB: Mark rows sent
 ```
@@ -126,15 +128,18 @@ sequenceDiagram
   of at most 30 days, so a late event cannot outlive its tombstone. An account
   merged into another is tombstoned the same way, and is reported as
   `user_merged` rather than `user_deleted`. A merged-away account's tombstone
-  also keeps its username and the surviving `sub`, and is kept until the
-  surviving account is deleted, so an old username can still be resolved to
-  its replacement.
+  differs in two ways: it also keeps its username and the surviving `sub`, so
+  an old username can still be resolved to its replacement, and it is purged 60
+  days after the surviving account is deleted, not 60 days after the merge.
 - **Data held.** Largely the same user data the existing Auth0 Fivetran
   connector syncs: profile, emails, linked identities and metadata. Identity
   provider access tokens are not stored.
 - **Outbox.** Change events are written in the same transaction as the user
   row and published afterwards, so an event is never published for a change
-  that was not stored, or lost for one that was.
+  that was not stored, or lost for one that was. Rows for one Auth0 event are
+  written in the order the identity contract requires (for example
+  `primary_email_changed` before the old address's `email_removed`), and the
+  relay publishes each user's rows in the order they were written.
 - **Local development.** Authelia has no event stream, so the replica is
   populated from the auth service's own requests.
 
