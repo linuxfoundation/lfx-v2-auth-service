@@ -90,6 +90,22 @@ The NATS client can be configured using environment variables:
 - `NATS_MAX_RECONNECT`: Maximum reconnection attempts (default: `3`)
 - `NATS_RECONNECT_WAIT`: Time between reconnection attempts (default: `2s`)
 
+##### Database Configuration
+
+The user replica and identity event outbox live in Postgres. The connection is
+read from `DATABASE_URL`, or composed from the standard `PGHOST`, `PGPORT`,
+`PGUSER`, `PGPASSWORD`, `PGDATABASE` and `PGSSLMODE` variables. The schema is
+managed with embedded [golang-migrate](https://github.com/golang-migrate/migrate)
+migrations in `internal/infrastructure/postgres/migrations`, and queries in
+`internal/infrastructure/postgres/queries` are compiled with
+[sqlc](https://sqlc.dev) (`make sqlc`).
+
+The Helm chart's `database.mode` selects where the connection comes from:
+`database` (the default; a CloudNativePG `Database` on the `lfx-platform` local
+cluster), `cluster+database` (also renders the Cluster), or `external` (an
+existing Secret, as in all deployed environments). For local development
+without Kubernetes, `make db-local` starts a throwaway Postgres.
+
 ##### Auth0 Configuration
 
 The Auth0 integration can be configured using environment variables:

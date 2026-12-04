@@ -1,0 +1,75 @@
+-- name: GetUserForUpdate :one
+SELECT * FROM user_replica WHERE sub = $1 FOR UPDATE;
+
+-- name: InsertUser :exec
+INSERT INTO user_replica (sub, updated_at, user_data)
+VALUES ($1, $2, $3);
+
+-- name: UpdateUser :exec
+UPDATE user_replica
+SET updated_at = $2, user_data = $3
+WHERE sub = $1 AND deleted_at IS NULL;
+
+-- name: TombstoneUser :exec
+UPDATE user_replica
+SET user_data = NULL,
+    deleted_at = $2,
+    updated_at = $2,
+    merge_in_progress = false
+WHERE sub = $1;
+
+-- name: TombstoneMergedUser :exec
+UPDATE user_replica
+SET user_data = NULL,
+    deleted_at = $2,
+    updated_at = $2,
+    merge_in_progress = false,
+    merged_into_sub = $3,
+    merged_username = $4
+WHERE sub = $1;
+
+-- name: MarkMergeInProgress :execrows
+UPDATE user_replica
+SET merge_in_progress = true, merge_into_sub = $2
+WHERE sub = $1 AND deleted_at IS NULL;
+
+-- name: ResolveMergedUsername :one
+SELECT merged_into_sub FROM user_replica
+WHERE merged_username = $1 AND merged_into_sub IS NOT NULL
+LIMIT 1;
+
+-- name: PurgeTombstones :execrows
+-- A plain deletion tombstone is purged once it is older than the cutoff. A
+-- merge tombstone is kept while its surviving account is live or is itself a
+-- merge tombstone, and is purged once the survivor is gone or was deleted
+-- before the cutoff.
+DELETE FROM user_replica AS t
+WHERE t.deleted_at IS NOT NULL
+  AND CASE
+        WHEN t.merged_into_sub IS NULL THEN t.deleted_at < sqlc.arg(cutoff)::timestamptz
+        ELSE NOT EXISTS (
+            SELECT 1 FROM user_replica AS s
+            WHERE s.sub = t.merged_into_sub
+              AND (s.deleted_at IS NULL
+                   OR s.merged_into_sub IS NOT NULL
+                   OR s.deleted_at >= sqlc.arg(cutoff)::timestamptz)
+        )
+      END;
+
+-- name: InsertOutboxEvent :exec
+INSERT INTO identity_event_outbox (id, subject, payload)
+VALUES ($1, $2, $3);
+
+-- name: ListPendingOutboxEvents :many
+SELECT * FROM identity_event_outbox
+WHERE published_at IS NULL
+ORDER BY seq
+LIMIT $1
+FOR UPDATE SKIP LOCKED;
+
+-- name: MarkOutboxEventPublished :exec
+UPDATE identity_event_outbox SET published_at = now() WHERE seq = $1;
+
+-- name: DeletePublishedOutboxEvents :execrows
+DELETE FROM identity_event_outbox
+WHERE published_at IS NOT NULL AND published_at < $1;
