@@ -1,0 +1,149 @@
+# Auth Service Architecture
+
+This document describes how the auth service fits into the LFX v2 platform:
+the systems it talks to, the data it holds, and what it does and does not
+own. For the internal code layout, see the [README](../README.md). For
+per-operation contracts, see [`docs/subjects/`](subjects/) and
+[`docs/events/`](events/).
+
+## Overview
+
+The auth service is the platform's single point of access to user identity.
+Other services ask it about users over NATS request/reply instead of calling
+the identity provider directly. In deployed environments the identity
+provider is Auth0; in local development it is Authelia.
+
+Auth0 is the source of truth for user accounts. Everything the auth service
+stores about users is derived from Auth0 and can be rebuilt from it.
+
+## System context
+
+Solid lines exist today. Dashed lines are planned.
+
+```mermaid
+flowchart LR
+    subgraph callers["Platform services"]
+        selfserve["LFX Self Serve"]
+        others["Other v2 services"]
+    end
+
+    subgraph auth0["Auth0 (deployed)"]
+        mgmt["Management API"]
+        stream["Event Stream<br/>user.created / updated / deleted"]
+    end
+
+    subgraph authsvc["lfx-v2-auth-service"]
+        rpc["NATS request/reply handlers"]
+        consumer["Event stream consumer<br/>(Kubernetes lease leader)"]
+        relay["Outbox relay"]
+    end
+
+    pg[("Postgres<br/>users replica + outbox")]
+    kv[("NATS KV<br/>provisioning cursor")]
+    cdp["CDP (crowd.dev)"]
+    idstream[["JetStream<br/>identity_events<br/>lfx-events.identity.>"]]
+    synchelper["lfx-v1-sync-helper"]
+    v1["v1 user-service"]
+    fivetran["Fivetran → Snowflake"]
+
+    selfserve -- "lfx.auth-service.*" --> rpc
+    others -- "lfx.auth-service.*" --> rpc
+    rpc -- "M2M reads and writes" --> mgmt
+    stream -- "HTTPS event stream" --> consumer
+    consumer -- "cursor" --> kv
+    consumer -- "provision member" --> cdp
+    consumer -- "write member UUID" --> mgmt
+    rpc -- "lfx.user_profile.updated" --> callers
+    consumer -- "user_email_verified" --> callers
+
+    consumer -. "apply user changes" .-> pg
+    rpc -. "merge notification" .-> pg
+    pg -. "outbox rows" .-> relay
+    relay -. "publish" .-> idstream
+    idstream -. "consume" .-> synchelper
+    synchelper -. "M2M writes" .-> v1
+    pg -. "CDC (prod only)" .-> fivetran
+```
+
+## Integrations
+
+| System | Direction | Purpose |
+| --- | --- | --- |
+| NATS request/reply (`lfx.auth-service.*`) | Inbound | User lookups, profile and email changes, identity linking, impersonation. See [`docs/subjects/`](subjects/). |
+| Auth0 Management API | Outbound | Reads and writes user profiles, emails, linked identities and metadata with the service's M2M client. See [Flow A](auth-flows/A-auth-service-m2m-profile-lookup.md). |
+| Auth0 Event Stream | Inbound | User lifecycle events. One replica holds a Kubernetes lease and consumes the stream; its cursor is kept in NATS KV. |
+| CDP (crowd.dev) | Outbound | Gives newly verified users a CDP member and writes the member UUID back to Auth0. A scheduled job (`cmd/cdp-merge-repair`) repairs stale UUIDs after CDP merges. |
+| Core NATS events | Outbound | Fire-and-forget notifications: `lfx.user_profile.updated` and [`lfx.auth-service.user_email_verified`](subjects/user_email_verified.md). |
+| JetStream `identity_events` | Outbound (planned) | Durable user-change events. Contract: [`docs/events/identity.md`](events/identity.md). Consumed first by lfx-v1-sync-helper to keep the v1 user-service in step. |
+| Postgres | Owned (planned) | Replica of Auth0 users plus the transactional outbox. See [User replica](#user-replica). |
+| Fivetran | Outbound (planned, prod only) | Syncs the replica to Snowflake. |
+| Authelia, NATS KV, SMTP | Local development only | Stand-in identity provider. See [`internal/infrastructure/authelia`](../internal/infrastructure/authelia). |
+
+## User replica
+
+> Status: planned.
+
+The auth service keeps a copy of every Auth0 user in its own Postgres
+database. Auth0 only reports that a user changed, not what changed, so the
+replica is what lets the service turn Auth0 events into specific identity
+events (an email added, an identity unlinked) by comparing the stored row
+with the new one.
+
+```mermaid
+sequenceDiagram
+    participant A0 as Auth0 Event Stream
+    participant C as Consumer
+    participant DB as Postgres (users, outbox)
+    participant R as Outbox relay
+    participant JS as JetStream identity_events
+
+    A0->>C: user.updated (full user snapshot)
+    C->>DB: BEGIN
+    C->>DB: Read stored row, skip if the event is older
+    C->>DB: Upsert user row
+    C->>DB: Insert one outbox row per detected change
+    C->>DB: COMMIT
+    R->>DB: Read pending outbox rows
+    R->>JS: Publish with Nats-Msg-Id
+    R->>DB: Mark rows sent
+```
+
+- **Source.** The Auth0 Event Stream, plus a one-time backfill from the
+  Management API. The backfill loads users without publishing events.
+- **Ordering.** Auth0 does not guarantee event order. Events older than the
+  stored row are ignored.
+- **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
+  deletion time are kept, all personal data is cleared, later events for that
+  `sub` are ignored, and the tombstone is purged after about 7 days. An account
+  merged into another is tombstoned the same way, and is reported as
+  `user_merged` rather than `user_deleted`.
+- **Data held.** Largely the same user data the existing Auth0 Fivetran
+  connector syncs: profile, emails, linked identities and metadata. Identity
+  provider access tokens are not stored.
+- **Outbox.** Change events are written in the same transaction as the user
+  row and published afterwards, so an event is never published for a change
+  that was not stored, or lost for one that was.
+- **Local development.** Authelia has no event stream, so the replica is
+  populated from the auth service's own requests.
+
+The database is provisioned in `lfx-v2-opentofu` on the shared RDS instance.
+Its credentials are rotated by Secrets Manager and reach the service through
+the existing `auth-secrets` Kubernetes Secret.
+
+## What the service owns
+
+- The NATS request/reply contracts under `lfx.auth-service.*`.
+- The `identity_events` stream and its event contract.
+- The user replica and outbox database (planned).
+- The provisioning cursor in NATS KV.
+
+## What the service does not own
+
+- **User accounts.** Auth0 is the source of truth. The replica is a derived
+  copy and is never written back to Auth0.
+- **Login.** Applications sign users in with Auth0 directly. See
+  [Auth Flows](auth-flows/README.md).
+- **v1 user data.** lfx-v1-sync-helper applies identity events to the v1
+  user-service.
+- **CDP members.** CDP owns member records; the auth service only creates
+  members and stores their UUID on the Auth0 user.
