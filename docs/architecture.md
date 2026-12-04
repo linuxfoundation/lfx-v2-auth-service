@@ -109,9 +109,13 @@ sequenceDiagram
 ```
 
 - **Source.** The Auth0 Event Stream, plus a one-time backfill from the
-  Management API. The stream consumer starts before the backfill, and the
-  backfill only inserts users that have no row yet. The backfill publishes no
-  events, and changes made before a user is first stored are not published.
+  Management API. The backfill goes through the same ordering and comparison
+  as stream events, except that a user with no row yet is inserted without
+  publishing events.
+- **Events.** Each Auth0 event is compared with the stored row, and every
+  difference becomes an identity event. A user with no row yet is compared
+  with an empty user, so a new account's verified emails produce
+  `email_added`. Only the backfill's first insert of a user is silent.
 - **Ordering.** Auth0 does not guarantee event order. Events older than the
   stored row are ignored.
 - **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
