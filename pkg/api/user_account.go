@@ -72,8 +72,21 @@ type UserAccount struct {
 	// nothing verifies it. It is omitted when empty.
 	Country string `json:"country,omitempty"`
 	// Blocked says whether an administrator has blocked the account. It is
-	// nil, and omitted, when the identity provider has no such state.
+	// nil, and omitted, when the identity provider has no such state. A block
+	// of sign-in after failed attempts is SignInBlocked.
 	Blocked *bool `json:"blocked,omitempty"`
+	// SignInBlocked says whether the identity provider holds at least one
+	// block of sign-in to the account after failed sign-in attempts. Such a
+	// block is for a login identifier of the account and usually for one IP
+	// address, so the person may still be able to sign in from another
+	// address. The value does not say so: a block of sign-in from every
+	// address, which a provider set to lock accounts makes, reads true as
+	// well.
+	//
+	// It is nil, and omitted, when that is not known: the identity provider
+	// has no such state, or could not be asked. A missing value never means
+	// false.
+	SignInBlocked *bool `json:"sign_in_blocked,omitempty"`
 	// Emails lists the primary email first, when the account has one, then
 	// the linked emails. The service never sends null for it.
 	Emails []UserAccountEmail `json:"emails"`

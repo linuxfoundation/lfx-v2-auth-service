@@ -74,7 +74,8 @@ const (
 
 	// UserAccountReadSubject is the subject for reading one account by its user
 	// ID or LF username: the username, the display name, the emails, the linked
-	// logins and the administrator block. It is for trusted internal services:
+	// logins, the administrator block and the block of sign-in after failed
+	// attempts. It is for trusted internal services:
 	// no token is verified, so the calling service authorizes the person.
 	// The request and reply types are in pkg/api.
 	// The subject is of the form: lfx.auth-service.user_account.read

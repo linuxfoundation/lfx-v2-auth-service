@@ -344,3 +344,46 @@ func TestRetryAfterFromError(t *testing.T) {
 		}
 	})
 }
+
+// A client follows a redirect unless it is told not to. With NoRedirects it
+// returns the redirect response as it is and sends nothing to its target.
+func TestClient_NoRedirects(t *testing.T) {
+	tests := []struct {
+		name        string
+		noRedirects bool
+		wantStatus  int
+		wantTarget  int
+	}{
+		{name: "by default the redirect is followed", wantStatus: http.StatusOK, wantTarget: 1},
+		{name: "with NoRedirects it is returned", noRedirects: true, wantStatus: http.StatusFound, wantTarget: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var start, target int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/target" {
+					target++
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				start++
+				http.Redirect(w, r, "/target", http.StatusFound)
+			}))
+			defer server.Close()
+
+			client := NewClient(Config{Timeout: 5 * time.Second, NoRedirects: tt.noRedirects})
+
+			resp, err := client.Request(context.Background(), http.MethodGet, server.URL+"/start", nil, nil)
+			if err != nil {
+				t.Fatalf("Expected no error, got %v", err)
+			}
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("Expected status code %d, got %d", tt.wantStatus, resp.StatusCode)
+			}
+			if start != 1 || target != tt.wantTarget {
+				t.Errorf("Expected 1 request to the start and %d to the target, got %d and %d", tt.wantTarget, start, target)
+			}
+		})
+	}
+}

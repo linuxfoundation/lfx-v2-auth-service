@@ -35,6 +35,11 @@ type Config struct {
 	// request URLs carry personal data can add otelhttp.WithFilter to keep
 	// those requests out of traces: client spans record the full URL.
 	OTelOptions []otelhttp.Option
+
+	// NoRedirects makes the client return a redirect response as it is,
+	// instead of following it. A caller that promises how many requests it
+	// sends sets it: every redirect the client follows is one more request.
+	NoRedirects bool
 }
 
 // DefaultConfig returns a Config with sensible defaults

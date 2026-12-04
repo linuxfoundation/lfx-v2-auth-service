@@ -195,8 +195,8 @@ func isUserAccountUsername(s string) bool {
 
 // GetUserAccount handles lfx.auth-service.user_account.read: one account's LF
 // username, display name, organization, job title, country, emails, linked
-// logins and administrator block, for a trusted internal service that names
-// the account by user ID or LF username.
+// logins, administrator block and block of sign-in after failed attempts, for
+// a trusted internal service that names the account by user ID or LF username.
 //
 // No token is read or verified: the bus carries no caller identity, so the
 // calling service authorizes the person. A failure replies one of three fixed
@@ -219,7 +219,7 @@ func (m *messageHandlerOrchestrator) GetUserAccount(ctx context.Context, msg por
 		return reply(api.UserAccountReadResponse{Error: api.ErrInvalidRequest})
 	}
 
-	user, err := m.readUserAccount(ctx, lookup)
+	user, signInBlocked, err := m.readUserAccount(ctx, lookup)
 	if err != nil {
 		// Decided before every other failure, so a provider failure is never
 		// reported as a missing account.
@@ -242,14 +242,15 @@ func (m *messageHandlerOrchestrator) GetUserAccount(ctx context.Context, msg por
 		"outcome", "found",
 		"identities", len(user.Identities),
 	)
-	return reply(api.UserAccountReadResponse{Success: true, Data: toUserAccount(user)})
+	return reply(api.UserAccountReadResponse{Success: true, Data: toUserAccount(user, signInBlocked)})
 }
 
 // readUserAccount reads the current record of the account a valid request
-// names. A username is first resolved by search, which only finds the account:
-// the record always comes from GetUser, which the identity provider answers
-// consistently, so a block set a moment ago shows.
-func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup userAccountLookup) (*model.User, error) {
+// names, and whether sign-in to it is blocked after failed attempts, which is
+// nil when that is not known. A username is first resolved by search, which
+// only finds the account: the record always comes from GetUser, which the
+// identity provider answers consistently, so a block set a moment ago shows.
+func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup userAccountLookup) (*model.User, *bool, error) {
 	var reader port.UserAccountReader
 	switch {
 	case m.userAccountReader != nil:
@@ -257,10 +258,10 @@ func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup
 	case m.userReader != nil:
 		reader = m.userReader
 	default:
-		return nil, errUserAccountNoReader
+		return nil, nil, errUserAccountNoReader
 	}
 	if !m.userAccountLimiter.take(ctx) {
-		return nil, errUserAccountRateLimited
+		return nil, nil, errUserAccountRateLimited
 	}
 
 	// The Auth0 adapter reads by UserID, the Authelia one by Sub.
@@ -268,25 +269,47 @@ func (m *messageHandlerOrchestrator) readUserAccount(ctx context.Context, lookup
 	if lookup.by == "username" {
 		found, err := reader.SearchUser(ctx, &model.User{Username: lookup.value}, constants.CriteriaTypeUsername)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		target = found
 	}
 
 	user, err := reader.GetUser(ctx, target)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The search and the read are two moments: a record that no longer holds
 	// the username when it is read is another account's, not the one asked for.
 	if lookup.by == "username" && userAccountUsername(user) != lookup.value {
-		return nil, errs.NewNotFound("the record no longer holds the username")
+		return nil, nil, errs.NewNotFound("the record no longer holds the username")
 	}
-	return user, nil
+	return user, readUserAccountSignInBlocked(ctx, reader, user), nil
+}
+
+// readUserAccountSignInBlocked asks the reader that read the record whether
+// sign-in to the account is blocked after failed attempts, with one more
+// request to the identity provider, sent once. It returns nil when that is not
+// known: the reader's backend has no such state, or the request failed.
+//
+// A failure never fails the account read. It is logged once, as a warning,
+// with the kind of failure and nothing of the account or of a block.
+func readUserAccountSignInBlocked(ctx context.Context, reader port.UserAccountReader, user *model.User) *bool {
+	blocks, ok := reader.(port.UserSignInBlockReader)
+	if !ok {
+		return nil
+	}
+
+	blocked, err := blocks.SignInBlocked(ctx, user)
+	if err != nil {
+		slog.WarnContext(ctx, "user account sign-in block is not known", "error", err)
+		return nil
+	}
+	return &blocked
 }
 
 // toUserAccount maps a user record to the reply of the account read.
-func toUserAccount(user *model.User) *api.UserAccount {
+// signInBlocked is nil when it is not known, and is then left out.
+func toUserAccount(user *model.User, signInBlocked *bool) *api.UserAccount {
 	account := &api.UserAccount{
 		Username: userAccountUsername(user),
 		Emails:   userAccountEmails(user),
@@ -308,6 +331,7 @@ func toUserAccount(user *model.User) *api.UserAccount {
 		blocked := *user.Blocked
 		account.Blocked = &blocked
 	}
+	account.SignInBlocked = signInBlocked
 	return account
 }
 

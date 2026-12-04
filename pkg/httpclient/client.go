@@ -251,11 +251,17 @@ func NewClient(config Config) *Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	httpClient := &http.Client{
+		Timeout:   config.Timeout,
+		Transport: otelhttp.NewTransport(base, config.OTelOptions...),
+	}
+	if config.NoRedirects {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
 	return &Client{
-		config: config,
-		httpClient: &http.Client{
-			Timeout:   config.Timeout,
-			Transport: otelhttp.NewTransport(base, config.OTelOptions...),
-		},
+		config:     config,
+		httpClient: httpClient,
 	}
 }

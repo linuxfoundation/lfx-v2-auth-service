@@ -43,6 +43,11 @@ func TestSanitizeURL(t *testing.T) {
 			expected: "https://auth.example.com/api/v2/users/auth0%7C64f%2A%2A%2A%2A",
 		},
 		{
+			name:     "url with user blocks user id",
+			input:    "https://auth.example.com/api/v2/user-blocks/auth0%7C64f123456789?consider_brute_force_enablement=true",
+			expected: "https://auth.example.com/api/v2/user-blocks/auth0%7C64f%2A%2A%2A%2A?consider_brute_force_enablement=true",
+		},
+		{
 			name:     "url with lucene search for email",
 			input:    "https://auth.example.com/api/v2/users?q=identities.profileData.email:john.doe@example.com&search_engine=v3",
 			expected: "https://auth.example.com/api/v2/users?q=identities.profileData.email%3Ajoh%2A%2A%2A%2A%40example.com&search_engine=v3",

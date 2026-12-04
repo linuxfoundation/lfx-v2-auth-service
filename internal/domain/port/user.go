@@ -41,6 +41,18 @@ type UserAccountReader interface {
 	SearchUser(ctx context.Context, user *model.User, criteria string) (*model.User, error)
 }
 
+// UserSignInBlockReader is the optional part of a UserAccountReader: a reader
+// implements it when its identity provider blocks sign-in after failed
+// attempts and can say so. The account read asks the reader that read the
+// record, so a backend with no such state implements nothing.
+type UserSignInBlockReader interface {
+	// SignInBlocked reports whether the identity provider holds at least one
+	// block of sign-in to the account of user after failed sign-in attempts.
+	// It makes one request and returns nothing else of a block. Its error
+	// holds nothing of the account or of a block: it may be logged.
+	SignInBlocked(ctx context.Context, user *model.User) (bool, error)
+}
+
 // UserAccountSearcher searches accounts by name, by the start of a username or
 // by email address, for trusted internal services. Unlike UserSearcher it
 // authorizes no caller, and it never returns an email.

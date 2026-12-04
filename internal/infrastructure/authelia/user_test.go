@@ -17,6 +17,9 @@ import (
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/converters"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
@@ -551,4 +554,36 @@ func TestUserReaderWriter_UnlinkIdentity_RequiresAutheliaToken(t *testing.T) {
 			assert.Empty(t, storage.users[lookupKey].AlternateEmails)
 		})
 	}
+}
+
+// accountReadMessage is a request on the account read subject.
+type accountReadMessage struct{ data string }
+
+func (m accountReadMessage) Subject() string      { return constants.UserAccountReadSubject }
+func (m accountReadMessage) Data() []byte         { return []byte(m.data) }
+func (m accountReadMessage) Respond([]byte) error { return nil }
+
+// Authelia records no block of sign-in after failed attempts that this
+// service can read, so its reader cannot be asked for one and its account
+// read leaves sign_in_blocked out: an absent field is "not known", never
+// "not blocked".
+func TestUserAccountRead_NoSignInBlocked(t *testing.T) {
+	ctx := context.Background()
+	storage := &mockStorageReaderWriter{}
+	account := &AutheliaUser{User: &model.User{Sub: "sub-1", Username: "jdoe", PrimaryEmail: "jdoe@example.test"}}
+	storage.users = map[string]*AutheliaUser{
+		storage.BuildLookupKey(ctx, "sub", account.BuildSubIndexKey(ctx)): account,
+	}
+	var reader port.UserReader = &userReaderWriter{storage: storage}
+
+	_, canSay := reader.(port.UserSignInBlockReader)
+	require.False(t, canSay)
+
+	handler := service.NewMessageHandlerOrchestrator(service.WithUserReaderForMessageHandler(reader))
+	reply, err := handler.GetUserAccount(ctx, accountReadMessage{data: `{"user_id":"sub-1"}`})
+
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"success":true,"data":{"username":"jdoe",`+
+		`"emails":[{"email":"jdoe@example.test","primary":true,"verified":false}],"logins":[]}}`, string(reply))
+	require.NotContains(t, string(reply), "sign_in_blocked")
 }
