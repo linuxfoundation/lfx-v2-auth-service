@@ -125,7 +125,10 @@ sequenceDiagram
   exceed its [log retention](https://auth0.com/docs/deploy-monitor/logs/log-data-retention)
   of at most 30 days, so a late event cannot outlive its tombstone. An account
   merged into another is tombstoned the same way, and is reported as
-  `user_merged` rather than `user_deleted`.
+  `user_merged` rather than `user_deleted`. A merged-away account's tombstone
+  also keeps its username and the surviving `sub`, and is kept until the
+  surviving account is deleted, so an old username can still be resolved to
+  its replacement.
 - **Data held.** Largely the same user data the existing Auth0 Fivetran
   connector syncs: profile, emails, linked identities and metadata. Identity
   provider access tokens are not stored.
