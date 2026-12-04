@@ -63,6 +63,69 @@ spec:
           - name: PROVISIONING_CURSOR_BUCKET
             value: {{ .Values.nats.provisioning_cursor_kv_bucket.name | quote }}
           {{- end }}
+          {{- /*
+          The connection fields are passed as separate Secret-backed variables;
+          the app composes the DSN in-process so the password is never
+          interpolated into the pod spec.
+          */}}
+          {{- if or (eq .Values.database.mode "database") (eq .Values.database.mode "cluster+database") }}
+          {{- $secret := include "lfx-v2-auth-service.cloudNativePGAppSecret" . }}
+          - name: PGHOST
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: host
+          - name: PGPORT
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: port
+          - name: PGUSER
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: username
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: password
+          - name: PGDATABASE
+            value: {{ .Values.database.cloudNativePG.databaseName | quote }}
+          {{- else if and .Values.database.external.secretName (eq (default "fields" .Values.database.external.shape) "url") }}
+          - name: DATABASE_URL
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ .Values.database.external.secretKey }}
+          {{- else if .Values.database.external.secretName }}
+          {{- $keys := .Values.database.external.keys }}
+          - name: PGHOST
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "host" $keys.host }}
+          - name: PGPORT
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "port" $keys.port }}
+          - name: PGUSER
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "username" $keys.username }}
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "password" $keys.password }}
+          - name: PGDATABASE
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "dbname" $keys.dbname }}
+          {{- end }}
           {{- $otelServiceName := .Values.app.otel.serviceName | toString | trim }}
           {{- if ne $otelServiceName "" }}
           - name: OTEL_SERVICE_NAME

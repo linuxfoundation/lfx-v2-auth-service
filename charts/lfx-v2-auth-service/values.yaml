@@ -230,6 +230,61 @@ nats:
     # duplicateWindow is how long a Nats-Msg-Id is remembered for deduplication
     duplicateWindow: 2m
 
+# database is the Postgres database holding the Auth0 user replica and the
+# identity event outbox.
+database:
+  # mode selects the database provider:
+  #   "database"         - (default, local development) create a
+  #                        CloudNativePG Database CR against an existing
+  #                        Cluster, such as the one lfx-platform provisions.
+  #                        The CloudNativePG operator must already be
+  #                        installed; this chart does not install it.
+  #   "cluster+database" - create both a CloudNativePG Cluster and a Database
+  #                        CR, for a cluster-less standalone install.
+  #   "external"         - connect to an existing PostgreSQL (shared RDS in
+  #                        deployed environments) through a Kubernetes Secret
+  #                        that is supplied outside this chart. Deployed
+  #                        environments always use this mode.
+  mode: database
+
+  # cloudNativePG configures the CloudNativePG Cluster and Database (modes
+  # "database" and "cluster+database").
+  cloudNativePG:
+    # clusterName is the existing CloudNativePG Cluster ("database" mode) or
+    # the Cluster this chart renders ("cluster+database" mode). The operator
+    # creates the <clusterName>-app secret the deployment reads.
+    clusterName: lfx-postgres
+    # databaseName is the PostgreSQL database created on the Cluster.
+    databaseName: auth_service
+    # cluster applies only in "cluster+database" mode.
+    cluster:
+      instances: 1
+      storage:
+        size: 1Gi
+
+  # external configures an existing PostgreSQL connection (mode "external").
+  # The credentials are rotated by Secrets Manager and read into the pod
+  # environment at start, so a rotation needs a rolling restart (for example
+  # with the reloader.stakater.com/auto annotation set in `annotations`).
+  external:
+    # secretName is the Secret holding the connection details.
+    secretName: ""
+    # shape selects how the connection is read from the Secret:
+    #   "fields" - separate host/port/username/password/dbname keys (the
+    #              standard RDS credential layout), mapped by `keys`.
+    #   "url"    - a single connection string in `secretKey`.
+    shape: fields
+    # secretKey is the key holding the connection string (shape "url").
+    secretKey: url
+    # keys maps each connection field to a key in the Secret (shape
+    # "fields"); the defaults match the AWS RDS standard JSON layout.
+    keys:
+      host: host
+      port: port
+      username: username
+      password: password
+      dbname: dbname
+
 # serviceAccount is the configuration for the Kubernetes service account
 ## This will be used only if the USER_REPOSITORY_TYPE is authelia
 serviceAccount:

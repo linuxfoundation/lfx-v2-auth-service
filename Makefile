@@ -44,6 +44,15 @@ deps: ## Install dependencies
 apigen: deps ## Generate API code using Goa
 	goa gen github.com/linuxfoundation/lfx-v2-auth-service/cmd/server/design
 
+.PHONY: sqlc
+sqlc: ## Generate the database query code with sqlc
+	sqlc generate
+
+.PHONY: db-local
+db-local: ## Run a throwaway local Postgres on port 55432 (stop with: docker rm -f auth-service-pg)
+	docker run -d --rm --name auth-service-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=auth_service -p 55432:5432 postgres:17
+	@echo "export DATABASE_URL='postgres://postgres:postgres@localhost:55432/auth_service?sslmode=disable'"
+
 .PHONY: setup
 setup: ## Setup development environment
 	@echo "Setting up development environment..."
