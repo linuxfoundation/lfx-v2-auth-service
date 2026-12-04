@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph auth0["Auth0 (deployed)"]
         mgmt["Management API"]
-        stream["Event Stream<br/>user.created / updated / deleted"]
+        stream["Event Stream<br/>user.created / updated"]
     end
 
     subgraph authsvc["lfx-v2-auth-service"]
@@ -48,7 +48,7 @@ flowchart LR
 
     selfserve -- "lfx.auth-service.*" --> rpc
     others -- "lfx.auth-service.*" --> rpc
-    rpc -- "M2M reads and writes" --> mgmt
+    rpc -- "M2M or caller token" --> mgmt
     stream -- "HTTPS event stream" --> consumer
     consumer -- "cursor" --> kv
     consumer -- "provision member" --> cdp
@@ -70,14 +70,14 @@ flowchart LR
 | System | Direction | Purpose |
 | --- | --- | --- |
 | NATS request/reply (`lfx.auth-service.*`) | Inbound | User lookups, profile and email changes, identity linking, impersonation. See [`docs/subjects/`](subjects/). |
-| Auth0 Management API | Outbound | Reads and writes user profiles, emails, linked identities and metadata with the service's M2M client. See [Flow A](auth-flows/A-auth-service-m2m-profile-lookup.md). |
-| Auth0 Event Stream | Inbound | User lifecycle events. One replica holds a Kubernetes lease and consumes the stream; its cursor is kept in NATS KV. |
+| Auth0 Management API | Outbound | Reads and writes user profiles, emails, linked identities and metadata. Reads and service-initiated writes use the service's M2M client ([Flow A](auth-flows/A-auth-service-m2m-profile-lookup.md)); self-service profile updates and identity linking use the caller's Management API token ([Flow C](auth-flows/C-profile-update.md)). |
+| Auth0 Event Stream | Inbound | User lifecycle events. One replica holds a Kubernetes lease and consumes the stream; its cursor is kept in NATS KV. The replica will add `user.deleted`. |
 | CDP (crowd.dev) | Outbound | Gives newly verified users a CDP member and writes the member UUID back to Auth0. A scheduled job (`cmd/cdp-merge-repair`) repairs stale UUIDs after CDP merges. |
 | Core NATS events | Outbound | Fire-and-forget notifications: `lfx.user_profile.updated` and [`lfx.auth-service.user_email_verified`](subjects/user_email_verified.md). |
 | JetStream `identity_events` | Outbound (planned) | Durable user-change events. Contract: [`docs/events/identity.md`](events/identity.md). Consumed first by lfx-v1-sync-helper to keep the v1 user-service in step. |
 | Postgres | Owned (planned) | Replica of Auth0 users plus the transactional outbox. See [User replica](#user-replica). |
 | Fivetran | Outbound (planned, prod only) | Syncs the replica to Snowflake. |
-| Authelia, NATS KV, SMTP | Local development only | Stand-in identity provider. See [`internal/infrastructure/authelia`](../internal/infrastructure/authelia). |
+| Authelia, SMTP | Local development only | Stand-in identity provider. Its user storage uses NATS KV. See [`internal/infrastructure/authelia`](../internal/infrastructure/authelia). |
 
 ## User replica
 
@@ -109,12 +109,17 @@ sequenceDiagram
 ```
 
 - **Source.** The Auth0 Event Stream, plus a one-time backfill from the
-  Management API. The backfill loads users without publishing events.
+  Management API. The stream consumer starts before the backfill, and the
+  backfill only inserts users that have no row yet. The backfill publishes no
+  events, and changes made before a user is first stored are not published.
 - **Ordering.** Auth0 does not guarantee event order. Events older than the
   stored row are ignored.
 - **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
   deletion time are kept, all personal data is cleared, later events for that
-  `sub` are ignored, and the tombstone is purged after about 7 days. An account
+  `sub` are ignored, and the tombstone is purged after 60 days. Auth0 does not
+  publish how far back the event stream can resume, but it is not expected to
+  exceed its [log retention](https://auth0.com/docs/deploy-monitor/logs/log-data-retention)
+  of at most 30 days, so a late event cannot outlive its tombstone. An account
   merged into another is tombstoned the same way, and is reported as
   `user_merged` rather than `user_deleted`.
 - **Data held.** Largely the same user data the existing Auth0 Fivetran
