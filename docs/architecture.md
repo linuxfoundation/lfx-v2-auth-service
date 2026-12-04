@@ -71,7 +71,7 @@ flowchart LR
 | --- | --- | --- |
 | NATS request/reply (`lfx.auth-service.*`) | Inbound | User lookups, profile and email changes, identity linking, impersonation. See [`docs/subjects/`](subjects/). |
 | Auth0 Management API | Outbound | Reads and writes user profiles, emails, linked identities and metadata. Reads and service-initiated writes use the service's M2M client ([Flow A](auth-flows/A-auth-service-m2m-profile-lookup.md)); self-service profile updates and identity linking use the caller's Management API token ([Flow C](auth-flows/C-profile-update.md)). |
-| Auth0 Event Stream | Inbound | User lifecycle events. One replica holds a Kubernetes lease and consumes the stream; its cursor is kept in NATS KV. The replica will add `user.deleted`. |
+| Auth0 Event Stream | Inbound | User lifecycle events. One pod holds a Kubernetes lease and consumes the stream; its cursor is kept in NATS KV. The planned user replica will add `user.deleted`. |
 | CDP (crowd.dev) | Outbound | Gives newly verified users a CDP member and writes the member UUID back to Auth0. A scheduled job (`cmd/cdp-merge-repair`) repairs stale UUIDs after CDP merges. |
 | Core NATS events | Outbound | Fire-and-forget notifications: `lfx.user_profile.updated` and [`lfx.auth-service.user_email_verified`](subjects/user_email_verified.md). |
 | JetStream `identity_events` | Outbound (planned) | Durable user-change events. Contract: [`docs/events/identity.md`](events/identity.md). Consumed first by lfx-v1-sync-helper to keep the v1 user-service in step. |
