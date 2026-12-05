@@ -75,7 +75,7 @@ has the full reference (subjects, payloads, examples):
 - **[Identity Events](docs/events/identity.md)** — durable user-change events published under `lfx-events.identity.>`
 - **[Indexer Contract](docs/indexer-contract.md)** — data sent to the indexer service (currently none)
 
-For end-to-end authentication flows, see **[Auth Flows](docs/auth-flows/README.md)**.
+For how the service fits into the platform, see **[Architecture](docs/architecture.md)**. For end-to-end authentication flows, see **[Auth Flows](docs/auth-flows/README.md)**.
 
 ---
 
