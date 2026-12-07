@@ -64,11 +64,28 @@ type DB interface {
 type Applier struct {
 	db  DB
 	now func() time.Time
+	// anyBaseAccount treats every record with a username as a base account,
+	// for identity providers whose subjects do not carry the auth0| prefix.
+	anyBaseAccount bool
+}
+
+// ApplierOption configures an Applier.
+type ApplierOption func(*Applier)
+
+// WithAnyBaseAccount treats every record that has a username as a base
+// account. It is for local development against an identity provider other
+// than Auth0.
+func WithAnyBaseAccount() ApplierOption {
+	return func(a *Applier) { a.anyBaseAccount = true }
 }
 
 // NewApplier creates an Applier.
-func NewApplier(db DB) *Applier {
-	return &Applier{db: db, now: time.Now}
+func NewApplier(db DB, opts ...ApplierOption) *Applier {
+	a := &Applier{db: db, now: time.Now}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
 }
 
 // Apply applies one change and writes the resulting identity events to the
@@ -79,6 +96,7 @@ func (a *Applier) Apply(ctx context.Context, change Change) error {
 	if err != nil {
 		return errs.NewValidation("user record is not valid")
 	}
+	incoming.anyBase = a.anyBaseAccount
 	if incoming.Sub == "" {
 		return errs.NewValidation("user record carries no user_id")
 	}
