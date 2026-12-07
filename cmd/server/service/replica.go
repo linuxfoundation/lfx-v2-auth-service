@@ -25,7 +25,7 @@ type userReplica struct {
 // migrations. It returns nil when no database is configured, so the service
 // runs without a replica, and also when the database cannot be reached, which
 // is logged: the replica must never take the request/reply subjects down.
-func newUserReplica(ctx context.Context) *userReplica {
+func newUserReplica(ctx context.Context, opts ...userreplica.ApplierOption) *userReplica {
 	dsn, err := postgres.DSNFromEnv()
 	if err != nil {
 		if errors.Is(err, postgres.ErrNotConfigured) {
@@ -46,7 +46,7 @@ func newUserReplica(ctx context.Context) *userReplica {
 		return nil
 	}
 
-	return &userReplica{pool: pool, applier: userreplica.NewApplier(pool)}
+	return &userReplica{pool: pool, applier: userreplica.NewApplier(pool, opts...)}
 }
 
 // startRelay publishes the outbox to the identity_events stream until ctx ends,

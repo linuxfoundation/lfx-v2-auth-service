@@ -34,6 +34,7 @@ type snapshot struct {
 	Sub           string
 	Username      string
 	UpdatedAt     time.Time
+	anyBase       bool
 	DeletedAt     time.Time
 	Email         string
 	EmailVerified bool
@@ -174,7 +175,7 @@ const authSubPrefix = "auth0|"
 // LFID is the record's root username and is never read from the subject or
 // from an identity's user_id.
 func (s snapshot) isBaseAccount() bool {
-	return strings.HasPrefix(s.Sub, authSubPrefix)
+	return s.anyBase || strings.HasPrefix(s.Sub, authSubPrefix)
 }
 
 // hasLFID reports whether the record is a base account with an LFID. Records

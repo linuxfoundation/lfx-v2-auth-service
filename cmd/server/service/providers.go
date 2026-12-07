@@ -27,6 +27,7 @@ import (
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/provisioning"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
 )
@@ -523,7 +524,14 @@ func QueueSubscriptions(ctx context.Context) error {
 
 	userReaderWriter := newUserReaderWriter(ctx)
 
-	replica := newUserReplica(ctx)
+	var replicaOpts []userreplica.ApplierOption
+	if os.Getenv(constants.UserRepositoryTypeEnvKey) == constants.UserRepositoryTypeAuthelia {
+		replicaOpts = append(replicaOpts, userreplica.WithAnyBaseAccount())
+	}
+	replica := newUserReplica(ctx, replicaOpts...)
+	if replica != nil && len(replicaOpts) > 0 {
+		userReaderWriter = userreplica.NewMirror(userReaderWriter, replica.applier)
+	}
 
 	opts := []service.MessageHandlerOrchestratorOption{
 		service.WithUserWriterForMessageHandler(userReaderWriter),
