@@ -9,6 +9,17 @@ import "context"
 type MessageHandler interface {
 	UserHandler
 	ImpersonationMessageHandler
+	UserMergeHandler
+}
+
+// UserMergeHandler defines the behavior of the merge notification handler.
+type UserMergeHandler interface {
+	NotifyUserMerge(ctx context.Context, msg TransportMessenger) ([]byte, error)
+}
+
+// UserMergeNotifier records that one account is being merged into another.
+type UserMergeNotifier interface {
+	MarkMerge(ctx context.Context, from, into string) error
 }
 
 // UserHandler defines the behavior of the user domain handlers
@@ -74,4 +85,10 @@ type EmailLinkingHandler interface {
 type PasswordManagementHandler interface {
 	ChangePassword(ctx context.Context, msg TransportMessenger) ([]byte, error)
 	SendResetPasswordLink(ctx context.Context, msg TransportMessenger) ([]byte, error)
+}
+
+// UsernameResolver resolves a username to the subject of its account from the
+// user replica. It reports false when the replica holds no such account.
+type UsernameResolver interface {
+	SubByUsername(ctx context.Context, username string) (string, bool, error)
 }

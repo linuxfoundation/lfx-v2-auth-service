@@ -65,6 +65,7 @@ type eventData struct {
 const (
 	EventTypeUserUpdated = "user.updated"
 	EventTypeUserCreated = "user.created"
+	EventTypeUserDeleted = "user.deleted"
 )
 
 // streamMessage is the envelope the events stream wraps each event in. The
@@ -158,4 +159,34 @@ func (u EventUser) hasDatabaseIdentity() bool {
 		return strings.HasPrefix(u.UserID, "auth0|")
 	}
 	return false
+}
+
+// userRecord returns the user record an event carries, as the raw JSON Auth0
+// sent, so the replica can store it whole.
+func userRecord(raw []byte) (json.RawMessage, error) {
+	body := json.RawMessage(raw)
+	var message streamMessage
+	if err := json.Unmarshal(raw, &message); err == nil && len(message.Event) > 0 {
+		body = message.Event
+	}
+
+	var event Event
+	if err := json.Unmarshal(body, &event); err != nil || len(event.Data) == 0 {
+		return nil, errs.NewValidation("event payload carries no data")
+	}
+
+	var nested struct {
+		Object json.RawMessage `json:"object"`
+		User   json.RawMessage `json:"user"`
+	}
+	if err := json.Unmarshal(event.Data, &nested); err != nil {
+		return nil, errs.NewValidation("event data is not a JSON object")
+	}
+	for _, candidate := range []json.RawMessage{nested.Object, nested.User} {
+		var probe EventUser
+		if len(candidate) > 0 && json.Unmarshal(candidate, &probe) == nil && strings.TrimSpace(probe.UserID) != "" {
+			return candidate, nil
+		}
+	}
+	return event.Data, nil
 }

@@ -30,12 +30,12 @@ WHERE sub = $1;
 
 -- name: MarkMergeInProgress :execrows
 UPDATE user_replica
-SET merge_in_progress = true, merge_into_sub = $2
+SET merge_in_progress = true, merged_into_sub = $2
 WHERE sub = $1 AND deleted_at IS NULL;
 
 -- name: ResolveMergedUsername :one
 SELECT merged_into_sub FROM user_replica
-WHERE merged_username = $1 AND merged_into_sub IS NOT NULL
+WHERE merged_username = $1 AND deleted_at IS NOT NULL AND merged_into_sub IS NOT NULL
 LIMIT 1;
 
 -- name: PurgeTombstones :execrows
@@ -73,3 +73,31 @@ UPDATE identity_event_outbox SET published_at = now() WHERE seq = $1;
 -- name: DeletePublishedOutboxEvents :execrows
 DELETE FROM identity_event_outbox
 WHERE published_at IS NOT NULL AND published_at < $1;
+
+-- name: LockUser :exec
+SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg(sub)::text, 0));
+
+-- name: GetUser :one
+SELECT * FROM user_replica WHERE sub = $1;
+
+-- name: InsertTombstone :exec
+INSERT INTO user_replica (sub, updated_at, deleted_at)
+VALUES ($1, $2, $2)
+ON CONFLICT (sub) DO NOTHING;
+
+-- name: TryLockOutboxRelay :one
+SELECT pg_try_advisory_xact_lock(7019201) AS locked;
+
+-- name: FindUsersByIdentity :many
+SELECT * FROM user_replica
+WHERE user_data -> 'identities' @> jsonb_build_array(
+    jsonb_build_object('connection', sqlc.arg(connection)::text, 'user_id', sqlc.arg(identity_id)::text)
+);
+
+-- name: FindUsersByVerifiedEmail :many
+SELECT * FROM user_replica
+WHERE user_replica_verified_emails(user_data) @> ARRAY[lower(sqlc.arg(email)::text)];
+
+-- name: FindUserByUsername :one
+SELECT * FROM user_replica
+WHERE user_data ->> 'username' = sqlc.arg(username)::text AND user_data IS NOT NULL;

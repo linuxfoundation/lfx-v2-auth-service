@@ -55,6 +55,12 @@ type messageHandlerOrchestrator struct {
 	userSearcher     port.UserSearcher
 	eventPublisher   port.EventPublisher
 	aliasManager     port.AliasManager
+	// userMergeNotifier records merge notifications. Without one the subject
+	// replies that it is unavailable.
+	userMergeNotifier port.UserMergeNotifier
+	// usernameResolver, when set, answers username lookups from the user
+	// replica before the derived mapping is used.
+	usernameResolver port.UsernameResolver
 	// userAccountReader, when set, serves the account read in place of
 	// userReader: a backend can bound that subject's calls on its own.
 	userAccountReader port.UserAccountReader
@@ -70,6 +76,20 @@ type messageHandlerOrchestrator struct {
 
 // MessageHandlerOrchestratorOption defines a function type for setting options
 type MessageHandlerOrchestratorOption func(*messageHandlerOrchestrator)
+
+// WithUsernameResolverForMessageHandler sets the replica lookup of usernames.
+func WithUsernameResolverForMessageHandler(resolver port.UsernameResolver) MessageHandlerOrchestratorOption {
+	return func(m *messageHandlerOrchestrator) {
+		m.usernameResolver = resolver
+	}
+}
+
+// WithUserMergeNotifierForMessageHandler sets the recorder of merge notifications.
+func WithUserMergeNotifierForMessageHandler(notifier port.UserMergeNotifier) MessageHandlerOrchestratorOption {
+	return func(m *messageHandlerOrchestrator) {
+		m.userMergeNotifier = notifier
+	}
+}
 
 // WithUserWriterForMessageHandler sets the user writer for the message handler orchestrator
 func WithUserWriterForMessageHandler(userWriter port.UserWriter) MessageHandlerOrchestratorOption {
@@ -254,12 +274,23 @@ func (m *messageHandlerOrchestrator) EmailToSub(ctx context.Context, msg port.Tr
 	return []byte(user.UserID), nil
 }
 
-// UsernameToSub converts a username to a sub using local mapping logic.
-// This derives the Auth0 sub deterministically without an external call.
-func (m *messageHandlerOrchestrator) UsernameToSub(_ context.Context, msg port.TransportMessenger) ([]byte, error) {
+// UsernameToSub converts a username to a sub. The user replica is read first;
+// a username it does not hold, or a replica that cannot be read, falls through
+// to the derived mapping. No call is made to Auth0.
+func (m *messageHandlerOrchestrator) UsernameToSub(ctx context.Context, msg port.TransportMessenger) ([]byte, error) {
 	username := strings.TrimSpace(string(msg.Data()))
 	if username == "" {
 		return m.errorResponse("username is required"), nil
+	}
+
+	if m.usernameResolver != nil {
+		sub, found, err := m.usernameResolver.SubByUsername(ctx, username)
+		switch {
+		case err != nil:
+			slog.WarnContext(ctx, "username lookup in the user replica failed, using the derived mapping", "error", err)
+		case found:
+			return []byte(sub), nil
+		}
 	}
 	return []byte(mapUsernameToSub(username)), nil
 }
