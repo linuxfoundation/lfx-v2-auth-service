@@ -1,0 +1,57 @@
+# User Merge Notification
+
+This document describes the NATS subject a merge processor uses to tell the
+auth service that one account is being merged into another.
+
+---
+
+## Merge Notification
+
+**Subject:** `lfx.auth-service.user_merge.notify`
+**Pattern:** Request/Reply
+
+The calling service is trusted: no token is verified.
+
+### Request Payload
+
+```json
+{
+  "op": "fyi",
+  "from_user_id": "auth0|123456789",
+  "to_user_id": "auth0|987654321"
+}
+```
+
+- `op` (string, required): the mode. Only `fyi` is supported. In this mode
+  the caller performs the merge itself and the service only records it.
+- `from_user_id` (string, required): the `sub` of the account that is merged
+  away.
+- `to_user_id` (string, required): the `sub` of the surviving account. It
+  must differ from `from_user_id`.
+
+**Warning:** both values are opaque Auth0 `sub` identifiers for Auth0 REST
+operations only. They are not LFIDs and must never be parsed, stripped of
+their `auth0|` prefix, or shown as usernames.
+
+### Reply
+
+```json
+{ "success": true }
+```
+
+or, on failure:
+
+```json
+{ "success": false, "error": "user not found" }
+```
+
+Errors are an invalid request, a `from_user_id` that the user replica does not
+hold, and `user merge notification is unavailable` when the service has no
+user replica or the notification could not be recorded.
+
+### Effect
+
+The service marks the merged-away account in the user replica. When the
+identity provider later reports that account's deletion, the service publishes
+`user_merged` (see [Identity Events](../events/identity.md)) instead of
+`user_deleted`.

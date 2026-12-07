@@ -40,6 +40,9 @@ type snapshot struct {
 	EmailVerified bool
 	Identities    []identity
 	Profile       map[string]string
+	// MeetingEmail is the user_metadata meeting_email as stored, which the
+	// user can write.
+	MeetingEmail string
 }
 
 type identity struct {
@@ -144,6 +147,10 @@ func parseSnapshot(record json.RawMessage) (snapshot, error) {
 		snap.Identities = append(snap.Identities, item)
 	}
 
+	if value, ok := user.UserMetadata["meeting_email"].(string); ok {
+		snap.MeetingEmail = strings.TrimSpace(value)
+	}
+
 	for _, key := range profileKeys {
 		value, ok := user.UserMetadata[key]
 		if !ok {
@@ -203,6 +210,19 @@ func (s snapshot) verifiedEmails() map[string]string {
 		}
 	}
 	return emails
+}
+
+// meetingEmail returns the meeting email when it matches a verified address of
+// the account, and the empty string otherwise. Users can write user_metadata,
+// so the stored value is not trusted on its own.
+func (s snapshot) meetingEmail() string {
+	if s.MeetingEmail == "" {
+		return ""
+	}
+	if verified, ok := s.verifiedEmails()[strings.ToLower(s.MeetingEmail)]; ok {
+		return verified
+	}
+	return ""
 }
 
 // primaryEmail returns the primary address when it is verified, and the empty

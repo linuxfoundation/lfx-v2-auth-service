@@ -17,6 +17,7 @@ const SubjectPrefix = "lfx-events.identity."
 // Identity event names, which are the last token of the subject.
 const (
 	eventEmailAdded          = "email_added"
+	eventMeetingEmailChanged = "meeting_email_changed"
 	eventEmailRemoved        = "email_removed"
 	eventPrimaryEmailChanged = "primary_email_changed"
 	eventIdentityLinked      = "identity_linked"
@@ -86,6 +87,13 @@ func diff(old, updated snapshot) []pendingEvent {
 		events = append(events, pendingEvent{
 			Name: eventPrimaryEmailChanged,
 			Data: map[string]any{"old_email": oldPrimary, "new_email": newPrimary},
+		})
+	}
+
+	if oldMeeting, newMeeting := old.meetingEmail(), updated.meetingEmail(); !strings.EqualFold(oldMeeting, newMeeting) {
+		events = append(events, pendingEvent{
+			Name: eventMeetingEmailChanged,
+			Data: map[string]any{"old_email": oldMeeting, "new_email": newMeeting},
 		})
 	}
 

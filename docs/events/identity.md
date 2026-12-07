@@ -56,8 +56,15 @@ Every event has the same envelope. Event-specific fields are in `data`.
 - `occurred_at` (string, required): when the change happened, in RFC 3339
   UTC.
 - `user.sub` (string, required): the user's subject identifier (Auth0 `sub`,
-  or the Authelia UUID in local development).
-- `user.username` (string, required): the user's LFID username.
+  or the Authelia UUID in local development). **Warning:** the `sub` is an
+  opaque Auth0 identifier for Auth0 REST operations only. It is not the
+  LFID and must never be parsed, stripped of its `auth0|` prefix, or shown
+  as a username or display text. Do not expose it outside such operations
+  without carrying this warning to the consumer.
+- `user.username` (string, required): the user's LFID username. It is the
+  `username` of the base account (an account whose `sub` starts with
+  `auth0|`), never derived from the `sub` or from an identity's `user_id`.
+  An event is published only for an account that has one.
 - `data` (object, required): the event-specific fields below. It is an empty
   object for events that have none.
 
@@ -95,6 +102,10 @@ Every event has the same envelope. Event-specific fields are in `data`.
 - `changed_fields` (array of string): the profile fields that changed, such
   as `name` or `picture`. Values are not included; consumers read the
   current profile through the auth service.
+- In `meeting_email_changed`, the address comes from the `meeting_email` key
+  of the user's `user_metadata`, which the user can write. It is reported
+  only while it matches one of the account's verified addresses, and reads
+  as empty otherwise.
 - `merged_user` (object): `sub` and `username` of the account merged into
   `user`. `user` (in the envelope, not `data`) is the surviving account.
   When an account is deleted because it was merged into another, the auth
