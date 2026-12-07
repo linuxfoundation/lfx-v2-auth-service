@@ -8,7 +8,7 @@ ALTER TABLE user_replica
     ADD CONSTRAINT user_replica_identity_ids_are_strings CHECK (
         user_data IS NULL
         OR (
-            jsonb_typeof(user_data -> 'identities') IS NOT DISTINCT FROM 'array'
+            coalesce(jsonb_typeof(user_data -> 'identities'), 'array') = 'array'
             AND NOT jsonb_path_exists(
                 user_data,
                 '$.identities[*] ? (@.user_id.type() != "string")'
