@@ -167,6 +167,27 @@ To create a new release of the auth service:
 - Pull request builds (`ko-build-branch.yaml`) only verify the container build;
   the workflow does not publish images or hold package write permission.
 
+### Backfilling the User Replica
+
+`cmd/user-replica-backfill` copies every Auth0 user into the user replica. It
+applies each user through the same code the events consumer uses, so a user the
+event stream has already replicated is only brought up to date, and an older
+record never overwrites a newer one. Run it once after the replica is deployed.
+
+```bash
+# Count the users only; nothing is written (the default).
+go run ./cmd/user-replica-backfill
+
+# Write to the database named by DATABASE_URL or the PG* variables.
+go run ./cmd/user-replica-backfill --dry-run=false --live
+```
+
+It reads the same `AUTH0_*` settings as the service and needs the Management API
+`read:users` scope. By default a user the replica has not seen publishes no
+identity events (`--silent=false` publishes them). `--limit N` stops after N
+users and `--query` narrows the Auth0 user search. The exit code is non-zero if
+any user could not be applied; the run can be repeated safely.
+
 ### Verifying Release Images
 
 Release images are signed keylessly by the `ko-build-tag.yaml` workflow. Verify a
