@@ -228,7 +228,10 @@ func TestPopulationWalker(t *testing.T) {
 				// read advances the bound onto it, the second cannot.
 				encode(t, w, tiePage)
 			case drain:
-				require.NoError(t, json.NewEncoder(w).Encode(mgmtUserPage{Total: len(tiePage), Users: tiePage}))
+				require.NoError(t, json.NewEncoder(w).Encode(struct {
+					Total int        `json:"total"`
+					Users []MgmtUser `json:"users"`
+				}{Total: len(tiePage), Users: tiePage}))
 			case pastTie:
 				encode(t, w, []MgmtUser{holder("after-tie", ts(3*time.Hour))})
 			case rangeOf(windowEnd, "*"):
@@ -371,7 +374,10 @@ func TestPopulationWalker(t *testing.T) {
 				// The exact-timestamp drain, verified against the total.
 				sawDrain = true
 				require.Contains(t, q, fmt.Sprintf("updated_at:[%s TO %s]", tie, tie))
-				require.NoError(t, json.NewEncoder(w).Encode(mgmtUserPage{Total: len(tiePage), Users: tiePage}))
+				require.NoError(t, json.NewEncoder(w).Encode(struct {
+					Total int        `json:"total"`
+					Users []MgmtUser `json:"users"`
+				}{Total: len(tiePage), Users: tiePage}))
 			case strings.Contains(q, "updated_at:{"+tie):
 				// The exclusive bound steps strictly past the drained block.
 				sawExclusive = true
@@ -402,7 +408,7 @@ func TestPopulationWalker(t *testing.T) {
 			if r.URL.Query().Get("include_totals") == "true" {
 				// One more holder than any pass ever returns — the reshuffle
 				// omission the count check exists to catch.
-				require.NoError(t, json.NewEncoder(w).Encode(mgmtUserPage{Total: len(tiePage) + 1, Users: tiePage}))
+				require.NoError(t, json.NewEncoder(w).Encode(testUserPage{Total: len(tiePage) + 1, Users: tiePage}))
 				return
 			}
 			require.NoError(t, json.NewEncoder(w).Encode(tiePage))
@@ -420,7 +426,7 @@ func TestPopulationWalker(t *testing.T) {
 			if r.URL.Query().Get("include_totals") == "true" {
 				// Auth0 caps the reported total at the window itself, so the
 				// cap is the largest value the guard will ever see.
-				require.NoError(t, json.NewEncoder(w).Encode(mgmtUserPage{Total: walkOffsetLimit, Users: tiePage}))
+				require.NoError(t, json.NewEncoder(w).Encode(testUserPage{Total: walkOffsetLimit, Users: tiePage}))
 				return
 			}
 			require.NoError(t, json.NewEncoder(w).Encode(tiePage))
@@ -492,4 +498,10 @@ func TestPopulationWalker(t *testing.T) {
 		assert.Empty(t, malformed)
 		assert.Equal(t, 2, transport.calls, "the dropped connection is retried")
 	})
+}
+
+// testUserPage is the include_totals=true envelope as the server serves it.
+type testUserPage struct {
+	Total int        `json:"total"`
+	Users []MgmtUser `json:"users"`
 }

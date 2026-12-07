@@ -10,6 +10,7 @@ package holderwalk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -56,6 +57,43 @@ type MgmtUser struct {
 type MgmtIdentity struct {
 	Connection string `json:"connection"`
 	UserID     any    `json:"user_id"`
+}
+
+// walkSpec is what one walk selects: an optional query narrowing the users and
+// the fields to request.
+type walkSpec struct {
+	query  string
+	fields string
+}
+
+// with returns the search query for the spec plus one more clause.
+func (s walkSpec) with(clause string) string {
+	if s.query == "" {
+		return clause
+	}
+	return s.query + " AND " + clause
+}
+
+// walkRow is one search result: the fields the walk pages on, and the whole
+// record as the server returned it.
+type walkRow struct {
+	UserID    string
+	UpdatedAt string
+	Raw       json.RawMessage
+}
+
+// UnmarshalJSON keeps the raw record next to the fields the walk reads.
+func (r *walkRow) UnmarshalJSON(data []byte) error {
+	var keys struct {
+		UserID    string `json:"user_id"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	r.UserID, r.UpdatedAt = keys.UserID, keys.UpdatedAt
+	r.Raw = append(r.Raw[:0], data...)
+	return nil
 }
 
 // Walker enumerates every user carrying a stored cdp_uuid.
@@ -111,6 +149,9 @@ const (
 	// searches are not supported on app_metadata fields; `_exists_` is the
 	// documented existence operator.
 	holderQuery = "_exists_:app_metadata.cdp_uuid"
+
+	// holderFields is what the holder walk reads of each user.
+	holderFields = "user_id,username,email,email_verified,updated_at,app_metadata,identities"
 
 	// drainPasses bounds re-reads of one tie block whose collected rows keep
 	// falling short of the server's total.
@@ -176,45 +217,72 @@ func linkedDatabaseUsername(identities []MgmtIdentity) string {
 func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, error) {
 	var population []Holder
 	var malformed []string
-	seen := make(map[string]struct{})
 
-	absorb := func(rows []MgmtUser) {
+	absorb := func(raw json.RawMessage) error {
+		var row MgmtUser
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return fmt.Errorf("decode user: %w", err)
+		}
+		stored, _ := row.AppMetadata["cdp_uuid"].(string)
+		stored = strings.TrimSpace(stored)
+		if stored == "" {
+			// The query selects on key existence, so this is a shape
+			// surprise that makes the enumeration inconclusive.
+			slog.WarnContext(ctx, "user matched _exists_:app_metadata.cdp_uuid but carries no string value",
+				"user_id", redaction.Redact(row.UserID))
+			malformed = append(malformed, row.UserID)
+			return nil
+		}
+		// Trimmed like provisioning trims its resolve inputs — an
+		// untrimmed legacy value must not resolve differently here than
+		// it would for the writer.
+		username := strings.TrimSpace(row.Username)
+		if !strings.HasPrefix(row.UserID, databaseUserIDPrefix) {
+			// The root username belongs to the primary identity; for a
+			// social- or enterprise-primary user it is not an LFID. Fall
+			// back to a linked database identity, and blank it only when
+			// there is none, so the user counts as skipped_no_lfid instead
+			// of being resolved as someone else.
+			username = linkedDatabaseUsername(row.Identities)
+		}
+		population = append(population, Holder{
+			UserID:        row.UserID,
+			Username:      username,
+			Email:         strings.TrimSpace(row.Email),
+			EmailVerified: row.EmailVerified,
+			StoredUUID:    strings.ToLower(stored),
+		})
+		return nil
+	}
+
+	err := w.WalkUsers(ctx, holderQuery, holderFields, absorb)
+	if err != nil {
+		return nil, nil, err
+	}
+	return population, malformed, nil
+}
+
+// WalkUsers visits the raw record of every user matching query ("" matches
+// all), once per user, in ascending updated_at order. fields is the
+// comma-separated list of fields to request ("" requests the whole record).
+// The walk is the one described on ListCDPUUIDHolders.
+func (w *Walker) WalkUsers(ctx context.Context, query, fields string, visit func(json.RawMessage) error) error {
+	spec := walkSpec{query: query, fields: fields}
+	seen := make(map[string]struct{})
+	users := 0
+
+	absorb := func(rows []walkRow) error {
 		for _, row := range rows {
 			if _, dup := seen[row.UserID]; dup {
 				continue
 			}
 			seen[row.UserID] = struct{}{}
-
-			stored, _ := row.AppMetadata["cdp_uuid"].(string)
-			stored = strings.TrimSpace(stored)
-			if stored == "" {
-				// The query selects on key existence, so this is a shape
-				// surprise that makes the enumeration inconclusive.
-				slog.WarnContext(ctx, "user matched _exists_:app_metadata.cdp_uuid but carries no string value",
-					"user_id", redaction.Redact(row.UserID))
-				malformed = append(malformed, row.UserID)
-				continue
+			users++
+			if err := visit(row.Raw); err != nil {
+				return err
 			}
-			// Trimmed like provisioning trims its resolve inputs — an
-			// untrimmed legacy value must not resolve differently here than
-			// it would for the writer.
-			username := strings.TrimSpace(row.Username)
-			if !strings.HasPrefix(row.UserID, databaseUserIDPrefix) {
-				// The root username belongs to the primary identity; for a
-				// social- or enterprise-primary user it is not an LFID. Fall
-				// back to a linked database identity, and blank it only when
-				// there is none, so the user counts as skipped_no_lfid instead
-				// of being resolved as someone else.
-				username = linkedDatabaseUsername(row.Identities)
-			}
-			population = append(population, Holder{
-				UserID:        row.UserID,
-				Username:      username,
-				Email:         strings.TrimSpace(row.Email),
-				EmailVerified: row.EmailVerified,
-				StoredUUID:    strings.ToLower(stored),
-			})
 		}
+		return nil
 	}
 
 	walkStart := time.Now
@@ -226,7 +294,7 @@ func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, er
 	bound := walkInitialBound
 	boundAt, err := time.Parse(time.RFC3339Nano, bound)
 	if err != nil {
-		return nil, nil, fmt.Errorf("population walk initial bound %s: %w", bound, err)
+		return fmt.Errorf("population walk initial bound %s: %w", bound, err)
 	}
 	exclusive := false
 	window := start.Sub(boundAt)
@@ -243,7 +311,7 @@ func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, er
 			remaining = windowEnd.Sub(boundAt)
 		}
 
-		rows, err := w.fetchWalkPage(ctx, bound, exclusive, upper, remaining > walkMinWindow)
+		rows, err := w.fetchWalkPage(ctx, spec, bound, exclusive, upper, remaining > walkMinWindow)
 		if errors.Is(err, errSearchUnavailable) {
 			window = remaining / 2
 			windowEnd = boundAt.Add(window)
@@ -252,9 +320,11 @@ func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, er
 			continue
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("population walk failed at bound %s: %w", bound, err)
+			return fmt.Errorf("population walk failed at bound %s: %w", bound, err)
 		}
-		absorb(rows)
+		if err := absorb(rows); err != nil {
+			return err
+		}
 		if len(rows) > 0 {
 			windowHadRows = true
 		}
@@ -282,29 +352,31 @@ func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, er
 			if exclusive {
 				// An exclusive lower bound must move strictly past itself; a
 				// server ignoring it would loop this walk forever.
-				return nil, nil, fmt.Errorf("population walk stalled: exclusive bound %s not honored", bound)
+				return fmt.Errorf("population walk stalled: exclusive bound %s not honored", bound)
 			}
-			tieRows, errDrain := w.drainTieBlock(ctx, bound)
+			tieRows, errDrain := w.drainTieBlock(ctx, spec, bound)
 			if errDrain != nil {
-				return nil, nil, errDrain
+				return errDrain
 			}
-			absorb(tieRows)
+			if err := absorb(tieRows); err != nil {
+				return err
+			}
 			exclusive = true
 			continue
 		}
 		nextAt, err := time.Parse(time.RFC3339Nano, nextBound)
 		if err != nil {
-			return nil, nil, fmt.Errorf("population walk cannot advance past updated_at %q: %w", nextBound, err)
+			return fmt.Errorf("population walk cannot advance past updated_at %q: %w", nextBound, err)
 		}
 		exclusive = false
 		bound, boundAt = nextBound, nextAt
 
 		if fetches%10 == 0 {
-			slog.InfoContext(ctx, "population walk progress", "pages", fetches, "users", len(population))
+			slog.InfoContext(ctx, "population walk progress", "pages", fetches, "users", users)
 		}
 	}
 
-	return population, malformed, nil
+	return nil
 }
 
 // drainTieBlock enumerates every holder sharing one exact updated_at. Deeper
@@ -315,12 +387,12 @@ func (w *Walker) ListCDPUUIDHolders(ctx context.Context) ([]Holder, []string, er
 // walk cannot prove complete fails the enumeration instead of passing as an
 // incomplete sampling frame. Rows come back sorted by user ID so the drain's
 // contribution to the population order is deterministic.
-func (w *Walker) drainTieBlock(ctx context.Context, ts string) ([]MgmtUser, error) {
-	collected := make(map[string]MgmtUser)
+func (w *Walker) drainTieBlock(ctx context.Context, spec walkSpec, ts string) ([]walkRow, error) {
+	collected := make(map[string]walkRow)
 	total := 0
 	for pass := 1; pass <= drainPasses; pass++ {
 		for page := 0; ; page++ {
-			rows, pageTotal, err := w.fetchTiePage(ctx, ts, page)
+			rows, pageTotal, err := w.fetchTiePage(ctx, spec, ts, page)
 			if err != nil {
 				return nil, fmt.Errorf("tie-block drain failed at updated_at %s: %w", ts, err)
 			}
@@ -340,7 +412,7 @@ func (w *Walker) drainTieBlock(ctx context.Context, ts string) ([]MgmtUser, erro
 			}
 		}
 		if len(collected) >= total {
-			rows := make([]MgmtUser, 0, len(collected))
+			rows := make([]walkRow, 0, len(collected))
 			for _, row := range collected {
 				rows = append(rows, row)
 			}
@@ -356,7 +428,7 @@ func (w *Walker) drainTieBlock(ctx context.Context, ts string) ([]MgmtUser, erro
 // fetchWalkPage reads page 0 above bound, up to upper ("*" for none). With
 // narrowable set, a 503 returns errSearchUnavailable at once so the walk can
 // shrink the window instead of retrying the same search.
-func (w *Walker) fetchWalkPage(ctx context.Context, bound string, exclusive bool, upper string, narrowable bool) ([]MgmtUser, error) {
+func (w *Walker) fetchWalkPage(ctx context.Context, spec walkSpec, bound string, exclusive bool, upper string, narrowable bool) ([]walkRow, error) {
 	// The exclusive open bracket steps strictly past a fully drained tie
 	// block; everywhere else the bound stays inclusive so a timestamp shared
 	// across a page edge is not skipped.
@@ -370,9 +442,9 @@ func (w *Walker) fetchWalkPage(ctx context.Context, bound string, exclusive bool
 	if upper != "*" {
 		closing = "}"
 	}
-	q := fmt.Sprintf("%s AND updated_at:%s%s TO %s%s", holderQuery, open, bound, upper, closing)
-	var rows []MgmtUser
-	if err := w.searchUsers(ctx, q, 0, false, narrowable, &rows); err != nil {
+	q := spec.with(fmt.Sprintf("updated_at:%s%s TO %s%s", open, bound, upper, closing))
+	var rows []walkRow
+	if err := w.searchUsers(ctx, spec, q, 0, false, narrowable, &rows); err != nil {
 		return nil, err
 	}
 	return rows, nil
@@ -380,20 +452,20 @@ func (w *Walker) fetchWalkPage(ctx context.Context, bound string, exclusive bool
 
 // mgmtUserPage is the include_totals=true response envelope.
 type mgmtUserPage struct {
-	Total int        `json:"total"`
-	Users []MgmtUser `json:"users"`
+	Total int       `json:"total"`
+	Users []walkRow `json:"users"`
 }
 
-func (w *Walker) fetchTiePage(ctx context.Context, ts string, page int) ([]MgmtUser, int, error) {
-	q := fmt.Sprintf("%s AND updated_at:[%s TO %s]", holderQuery, ts, ts)
+func (w *Walker) fetchTiePage(ctx context.Context, spec walkSpec, ts string, page int) ([]walkRow, int, error) {
+	q := spec.with(fmt.Sprintf("updated_at:[%s TO %s]", ts, ts))
 	var envelope mgmtUserPage
-	if err := w.searchUsers(ctx, q, page, true, false, &envelope); err != nil {
+	if err := w.searchUsers(ctx, spec, q, page, true, false, &envelope); err != nil {
 		return nil, 0, err
 	}
 	return envelope.Users, envelope.Total, nil
 }
 
-func (w *Walker) searchUsers(ctx context.Context, q string, page int, includeTotals, narrowable bool, out any) error {
+func (w *Walker) searchUsers(ctx context.Context, spec walkSpec, q string, page int, includeTotals, narrowable bool, out any) error {
 	params := url.Values{}
 	params.Set("q", q)
 	params.Set("sort", "updated_at:1")
@@ -401,8 +473,10 @@ func (w *Walker) searchUsers(ctx context.Context, q string, page int, includeTot
 	params.Set("per_page", fmt.Sprintf("%d", walkPageSize))
 	params.Set("include_totals", fmt.Sprintf("%t", includeTotals))
 	params.Set("search_engine", "v3")
-	params.Set("fields", "user_id,username,email,email_verified,updated_at,app_metadata,identities")
-	params.Set("include_fields", "true")
+	if spec.fields != "" {
+		params.Set("fields", spec.fields)
+		params.Set("include_fields", "true")
+	}
 
 	backoff := w.RetryBackoff
 	if backoff == 0 {
@@ -419,7 +493,7 @@ func (w *Walker) searchUsers(ctx context.Context, q string, page int, includeTot
 			httpclient.WithMethod(http.MethodGet),
 			httpclient.WithURL(fmt.Sprintf("https://%s/api/v2/users?%s", w.Domain, params.Encode())),
 			httpclient.WithToken(token),
-			httpclient.WithDescription("list cdp_uuid holders"),
+			httpclient.WithDescription("walk users"),
 		)
 
 		statusCode, errCall := request.Call(ctx, out)
