@@ -49,5 +49,6 @@ nats request lfx.auth-service.username_to_sub zephyr.stormwind
 - Usernames are matched exactly (case-sensitive, no normalization applied)
 - Leading/trailing whitespace in the request payload is trimmed automatically
 - The service works with Auth0, Authelia, and mock repositories based on configuration
+- When the user replica is configured, the subject comes from the stored account with that username. Otherwise, or when the replica holds no such account, it is derived from the username without any call to Auth0: a safe username is used as the ID, and any other is hashed
 - The returned subject identifier is the canonical user identifier used throughout the system
 - For Authelia-specific SUB identifier details and how they are populated, see: [`../../internal/infrastructure/authelia/README.md`](../../internal/infrastructure/authelia/README.md)

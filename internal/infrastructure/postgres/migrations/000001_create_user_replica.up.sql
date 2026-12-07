@@ -10,12 +10,13 @@ CREATE TABLE user_replica (
     updated_at        timestamptz NOT NULL,
     user_data         jsonb,
     deleted_at        timestamptz,
-    -- Set on the tombstone of an account merged into another.
+    -- The surviving account of a merge. Set on a live row by the
+    -- merge-notification RPC while merge_in_progress is true, and kept on the
+    -- tombstone once Auth0's user.deleted arrives.
     merged_into_sub   text,
+    -- The username of the merged-away account, kept on its tombstone.
     merged_username   text,
-    -- Set by the merge-notification RPC until Auth0's user.deleted arrives.
     merge_in_progress boolean     NOT NULL DEFAULT false,
-    merge_into_sub    text,
     created_at        timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT user_replica_tombstone_shape CHECK (
         (deleted_at IS NULL AND user_data IS NOT NULL)

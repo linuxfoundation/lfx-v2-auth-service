@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/auth0"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
@@ -109,6 +110,7 @@ type Consumer struct {
 	events       auth0.EventsClient
 	provisioner  Orchestrator
 	announcer    Announcer
+	replica      Replica
 	offsets      OffsetStore
 	eventTypes   []string
 	replayWindow time.Duration
@@ -167,6 +169,20 @@ func WithProvisioner(orchestrator Orchestrator) ConsumerOption {
 // event. It is optional: without one, no event is published.
 func WithAnnouncer(announcer Announcer) ConsumerOption {
 	return func(c *Consumer) { c.announcer = announcer }
+}
+
+// Replica applies Auth0 user changes to the user replica.
+type Replica interface {
+	Apply(ctx context.Context, change userreplica.Change) error
+}
+
+// WithReplica sets the user replica every user event is applied to. It also
+// subscribes the consumer to user.deleted, which only the replica acts on.
+func WithReplica(replica Replica) ConsumerOption {
+	return func(c *Consumer) {
+		c.replica = replica
+		c.eventTypes = append(c.eventTypes, EventTypeUserDeleted)
+	}
 }
 
 // WithOffsetStore sets where the stream position is persisted.
@@ -474,6 +490,15 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 		return c.advance(ctx, message.Offset)
 	}
 
+	if c.replica != nil {
+		if err := c.applyReplica(ctx, message, event); err != nil {
+			return err
+		}
+	}
+	if event.Type == EventTypeUserDeleted {
+		return c.advance(ctx, message.Offset)
+	}
+
 	request := user.ToRequest()
 
 	slog.InfoContext(ctx, "processing Auth0 event",
@@ -561,6 +586,61 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 	c.count(ctx, event, request.UserID, string(result.Outcome))
 
 	return c.advance(ctx, message.Offset)
+}
+
+// applyReplica applies the event to the user replica.
+//
+// A failure ends the connection so the event is retried, up to the same
+// ceiling as provisioning: past it the event is dropped, because the replica
+// recovers from the user's next event and a poisoned event must not wedge the
+// stream for everyone behind it. It returns nil when the event is dropped or
+// applied, and the error when the connection should end.
+func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event) error {
+	record, err := userRecord(message.Data)
+	if err != nil {
+		slog.WarnContext(ctx, "skipping an Auth0 event the replica cannot read",
+			"error", err,
+			"event_id", event.ID,
+		)
+		return nil
+	}
+
+	kind := userreplica.KindUpsert
+	if event.Type == EventTypeUserDeleted {
+		kind = userreplica.KindDelete
+	}
+	eventTime, _ := time.Parse(time.RFC3339Nano, event.Time)
+
+	err = c.replica.Apply(ctx, userreplica.Change{Kind: kind, Record: record, EventTime: eventTime})
+	if err == nil {
+		return nil
+	}
+
+	var validation errs.Validation
+	if errors.As(err, &validation) {
+		slog.WarnContext(ctx, "skipping an invalid Auth0 event for the replica",
+			"error", err,
+			"event_id", event.ID,
+		)
+		return nil
+	}
+
+	if c.exhausted(message.Offset) {
+		slog.ErrorContext(ctx, "giving up applying an event to the replica, moving past it",
+			"error", err,
+			"event_id", event.ID,
+			"attempts", maxEventAttempts,
+		)
+		c.forgetFailedEvent()
+		return nil
+	}
+
+	slog.ErrorContext(ctx, "applying an event to the replica failed, reconnecting to retry the event",
+		"error", err,
+		"event_id", event.ID,
+		"attempt", c.failedCount,
+	)
+	return err
 }
 
 // restartFromReplayWindow drops the stored offset so the next connection falls

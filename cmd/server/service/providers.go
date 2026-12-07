@@ -309,7 +309,7 @@ func newEmailVerifiedAnnouncer(ctx context.Context, auth0Config auth0.Config) pr
 // The stream fans out rather than load balancing — every connection receives
 // every event — so the consumer runs under a lease and the replicas that do
 // not hold it stand by.
-func startProvisioningConsumer(ctx context.Context) {
+func startProvisioningConsumer(ctx context.Context, replica *userReplica) {
 	if os.Getenv(constants.ProvisioningConsumerEnabledEnvKey) != "true" {
 		slog.InfoContext(ctx, "Auth0 events consumer is disabled")
 		return
@@ -368,13 +368,18 @@ func startProvisioningConsumer(ctx context.Context) {
 			return
 		}
 
-		consumer, err := provisioning.NewConsumer(
+		consumerOptions := []provisioning.ConsumerOption{
 			provisioning.WithEventsClient(eventsClient),
 			provisioning.WithProvisioner(orchestrator),
 			provisioning.WithAnnouncer(announcer),
 			provisioning.WithOffsetStore(offsets),
 			provisioning.WithReplayWindow(provisioningReplayWindow(ctx)),
-		)
+		}
+		if replica != nil {
+			consumerOptions = append(consumerOptions, provisioning.WithReplica(replica.applier))
+		}
+
+		consumer, err := provisioning.NewConsumer(consumerOptions...)
 		if err != nil {
 			slog.ErrorContext(ctx, "failed to create the Auth0 events consumer", "error", err)
 			return
@@ -505,6 +510,7 @@ func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[stri
 		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
 		constants.UserAccountReadSubject:              messageHandlerService.HandleMessage,
 		constants.UserAccountSearchSubject:            messageHandlerService.HandleMessage,
+		constants.UserMergeNotifySubject:              messageHandlerService.HandleMessage,
 	}
 }
 
@@ -517,6 +523,8 @@ func QueueSubscriptions(ctx context.Context) error {
 
 	userReaderWriter := newUserReaderWriter(ctx)
 
+	replica := newUserReplica(ctx)
+
 	opts := []service.MessageHandlerOrchestratorOption{
 		service.WithUserWriterForMessageHandler(userReaderWriter),
 		service.WithUserReaderForMessageHandler(userReaderWriter),
@@ -525,6 +533,13 @@ func QueueSubscriptions(ctx context.Context) error {
 		service.WithIdentityUnlinkerForMessageHandler(userReaderWriter),
 		service.WithPasswordHandlerForMessageHandler(userReaderWriter),
 		service.WithEventPublisherForMessageHandler(natsClient),
+	}
+
+	if replica != nil {
+		opts = append(opts,
+			service.WithUserMergeNotifierForMessageHandler(replica.applier),
+			service.WithUsernameResolverForMessageHandler(replica.applier),
+		)
 	}
 
 	// Only wire the alias manager for backends that meaningfully support
@@ -586,7 +601,10 @@ func QueueSubscriptions(ctx context.Context) error {
 		}
 	}
 
-	startProvisioningConsumer(ctx)
+	if replica != nil {
+		replica.startRelay(ctx)
+	}
+	startProvisioningConsumer(ctx, replica)
 
 	slog.DebugContext(ctx, "NATS subscriptions started successfully")
 	return nil

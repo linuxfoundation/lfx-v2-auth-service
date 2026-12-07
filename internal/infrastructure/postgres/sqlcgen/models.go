@@ -25,6 +25,5 @@ type UserReplica struct {
 	MergedIntoSub   pgtype.Text
 	MergedUsername  pgtype.Text
 	MergeInProgress bool
-	MergeIntoSub    pgtype.Text
 	CreatedAt       pgtype.Timestamptz
 }

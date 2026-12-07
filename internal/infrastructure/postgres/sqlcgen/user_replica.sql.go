@@ -24,8 +24,124 @@ func (q *Queries) DeletePublishedOutboxEvents(ctx context.Context, publishedAt p
 	return result.RowsAffected(), nil
 }
 
+const findUserByUsername = `-- name: FindUserByUsername :one
+SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica
+WHERE user_data ->> 'username' = $1::text AND user_data IS NOT NULL
+`
+
+func (q *Queries) FindUserByUsername(ctx context.Context, username string) (UserReplica, error) {
+	row := q.db.QueryRow(ctx, findUserByUsername, username)
+	var i UserReplica
+	err := row.Scan(
+		&i.Sub,
+		&i.UpdatedAt,
+		&i.UserData,
+		&i.DeletedAt,
+		&i.MergedIntoSub,
+		&i.MergedUsername,
+		&i.MergeInProgress,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const findUsersByIdentity = `-- name: FindUsersByIdentity :many
+SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica
+WHERE user_data -> 'identities' @> jsonb_build_array(
+    jsonb_build_object('connection', $1::text, 'user_id', $2::text)
+)
+`
+
+type FindUsersByIdentityParams struct {
+	Connection string
+	IdentityID string
+}
+
+func (q *Queries) FindUsersByIdentity(ctx context.Context, arg FindUsersByIdentityParams) ([]UserReplica, error) {
+	rows, err := q.db.Query(ctx, findUsersByIdentity, arg.Connection, arg.IdentityID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserReplica
+	for rows.Next() {
+		var i UserReplica
+		if err := rows.Scan(
+			&i.Sub,
+			&i.UpdatedAt,
+			&i.UserData,
+			&i.DeletedAt,
+			&i.MergedIntoSub,
+			&i.MergedUsername,
+			&i.MergeInProgress,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const findUsersByVerifiedEmail = `-- name: FindUsersByVerifiedEmail :many
+SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica
+WHERE user_replica_verified_emails(user_data) @> ARRAY[lower($1::text)]
+`
+
+func (q *Queries) FindUsersByVerifiedEmail(ctx context.Context, email string) ([]UserReplica, error) {
+	rows, err := q.db.Query(ctx, findUsersByVerifiedEmail, email)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserReplica
+	for rows.Next() {
+		var i UserReplica
+		if err := rows.Scan(
+			&i.Sub,
+			&i.UpdatedAt,
+			&i.UserData,
+			&i.DeletedAt,
+			&i.MergedIntoSub,
+			&i.MergedUsername,
+			&i.MergeInProgress,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getUser = `-- name: GetUser :one
+SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica WHERE sub = $1
+`
+
+func (q *Queries) GetUser(ctx context.Context, sub string) (UserReplica, error) {
+	row := q.db.QueryRow(ctx, getUser, sub)
+	var i UserReplica
+	err := row.Scan(
+		&i.Sub,
+		&i.UpdatedAt,
+		&i.UserData,
+		&i.DeletedAt,
+		&i.MergedIntoSub,
+		&i.MergedUsername,
+		&i.MergeInProgress,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getUserForUpdate = `-- name: GetUserForUpdate :one
-SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, merge_into_sub, created_at FROM user_replica WHERE sub = $1 FOR UPDATE
+SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica WHERE sub = $1 FOR UPDATE
 `
 
 func (q *Queries) GetUserForUpdate(ctx context.Context, sub string) (UserReplica, error) {
@@ -39,7 +155,6 @@ func (q *Queries) GetUserForUpdate(ctx context.Context, sub string) (UserReplica
 		&i.MergedIntoSub,
 		&i.MergedUsername,
 		&i.MergeInProgress,
-		&i.MergeIntoSub,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -58,6 +173,22 @@ type InsertOutboxEventParams struct {
 
 func (q *Queries) InsertOutboxEvent(ctx context.Context, arg InsertOutboxEventParams) error {
 	_, err := q.db.Exec(ctx, insertOutboxEvent, arg.ID, arg.Subject, arg.Payload)
+	return err
+}
+
+const insertTombstone = `-- name: InsertTombstone :exec
+INSERT INTO user_replica (sub, updated_at, deleted_at)
+VALUES ($1, $2, $2)
+ON CONFLICT (sub) DO NOTHING
+`
+
+type InsertTombstoneParams struct {
+	Sub       string
+	UpdatedAt pgtype.Timestamptz
+}
+
+func (q *Queries) InsertTombstone(ctx context.Context, arg InsertTombstoneParams) error {
+	_, err := q.db.Exec(ctx, insertTombstone, arg.Sub, arg.UpdatedAt)
 	return err
 }
 
@@ -112,19 +243,28 @@ func (q *Queries) ListPendingOutboxEvents(ctx context.Context, limit int32) ([]I
 	return items, nil
 }
 
+const lockUser = `-- name: LockUser :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+func (q *Queries) LockUser(ctx context.Context, sub string) error {
+	_, err := q.db.Exec(ctx, lockUser, sub)
+	return err
+}
+
 const markMergeInProgress = `-- name: MarkMergeInProgress :execrows
 UPDATE user_replica
-SET merge_in_progress = true, merge_into_sub = $2
+SET merge_in_progress = true, merged_into_sub = $2
 WHERE sub = $1 AND deleted_at IS NULL
 `
 
 type MarkMergeInProgressParams struct {
-	Sub          string
-	MergeIntoSub pgtype.Text
+	Sub           string
+	MergedIntoSub pgtype.Text
 }
 
 func (q *Queries) MarkMergeInProgress(ctx context.Context, arg MarkMergeInProgressParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markMergeInProgress, arg.Sub, arg.MergeIntoSub)
+	result, err := q.db.Exec(ctx, markMergeInProgress, arg.Sub, arg.MergedIntoSub)
 	if err != nil {
 		return 0, err
 	}
@@ -169,7 +309,7 @@ func (q *Queries) PurgeTombstones(ctx context.Context, cutoff pgtype.Timestamptz
 
 const resolveMergedUsername = `-- name: ResolveMergedUsername :one
 SELECT merged_into_sub FROM user_replica
-WHERE merged_username = $1 AND merged_into_sub IS NOT NULL
+WHERE merged_username = $1 AND deleted_at IS NOT NULL AND merged_into_sub IS NOT NULL
 LIMIT 1
 `
 
@@ -225,6 +365,17 @@ type TombstoneUserParams struct {
 func (q *Queries) TombstoneUser(ctx context.Context, arg TombstoneUserParams) error {
 	_, err := q.db.Exec(ctx, tombstoneUser, arg.Sub, arg.DeletedAt)
 	return err
+}
+
+const tryLockOutboxRelay = `-- name: TryLockOutboxRelay :one
+SELECT pg_try_advisory_xact_lock(7019201) AS locked
+`
+
+func (q *Queries) TryLockOutboxRelay(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, tryLockOutboxRelay)
+	var locked bool
+	err := row.Scan(&locked)
+	return locked, err
 }
 
 const updateUser = `-- name: UpdateUser :exec

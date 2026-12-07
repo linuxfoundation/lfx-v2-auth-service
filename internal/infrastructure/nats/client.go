@@ -262,3 +262,42 @@ func NewClient(ctx context.Context, config Config) (*NATSClient, error) {
 
 	return client, nil
 }
+
+// PublishJetStream publishes a message to a JetStream stream and returns once
+// the stream acknowledges it. msgID is sent as Nats-Msg-Id, so the stream
+// drops a duplicate publish within its duplicate window.
+func (c *NATSClient) PublishJetStream(ctx context.Context, subject, msgID string, data []byte) error {
+	if err := c.IsReady(ctx); err != nil {
+		return err
+	}
+
+	ctx, span := tracer.Start(ctx, "nats.publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", subject),
+			attribute.String("messaging.operation.type", "publish"),
+			attribute.Int("messaging.message.body.size", len(data)),
+		),
+	)
+	defer span.End()
+
+	js, err := jetstream.New(c.conn)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	msg := nats.NewMsg(subject)
+	msg.Header = make(nats.Header)
+	msg.Data = data
+	otel.GetTextMapPropagator().Inject(ctx, natsHeaderCarrier(msg.Header))
+
+	if _, err := js.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID)); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
+}

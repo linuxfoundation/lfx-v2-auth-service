@@ -1,0 +1,246 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package userreplica
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+)
+
+// credentialKeys are the identity fields that carry provider credentials. They
+// are removed before a record is stored.
+var credentialKeys = []string{"access_token", "refresh_token", "access_token_secret"}
+
+// profileKeys are the user_metadata fields whose change is reported as
+// profile_updated: the profile the service itself writes (auth0.Auth0UserMetadata).
+// Root fields such as picture and nickname are not listed, because Auth0
+// rewrites them from the linked provider on sign-in.
+var profileKeys = []string{
+	"name", "family_name", "given_name", "picture", "job_title", "organization",
+	"organization_domain", "country", "state_province", "city", "address",
+	"postal_code", "phone_number", "t_shirt_size", "bio", "skills", "zoneinfo",
+}
+
+// snapshot is the part of an Auth0 user record that identity events are
+// derived from.
+type snapshot struct {
+	Sub           string
+	Username      string
+	UpdatedAt     time.Time
+	DeletedAt     time.Time
+	Email         string
+	EmailVerified bool
+	Identities    []identity
+	Profile       map[string]string
+}
+
+type identity struct {
+	Provider      string
+	Connection    string
+	ID            string
+	Email         string
+	EmailVerified bool
+}
+
+type rawUser struct {
+	UserID        string         `json:"user_id"`
+	Username      string         `json:"username"`
+	UpdatedAt     string         `json:"updated_at"`
+	DeletedAt     string         `json:"deleted_at"`
+	Email         string         `json:"email"`
+	EmailVerified bool           `json:"email_verified"`
+	Identities    []rawIdentity  `json:"identities"`
+	UserMetadata  map[string]any `json:"user_metadata"`
+}
+
+type rawIdentity struct {
+	Provider    string `json:"provider"`
+	Connection  string `json:"connection"`
+	UserID      any    `json:"user_id"`
+	ProfileData *struct {
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+	} `json:"profileData"`
+}
+
+// decodeNumbers decodes JSON keeping numbers exact. Without it a numeric
+// provider ID above 2^53 is rounded, and a float renders in exponent form.
+func decodeNumbers(record json.RawMessage, into any) error {
+	decoder := json.NewDecoder(bytes.NewReader(record))
+	decoder.UseNumber()
+	return decoder.Decode(into)
+}
+
+// sanitize removes provider credentials from a user record, stores every
+// identity's user_id as a string, and returns the JSON to store. Providers
+// differ on the type of the ID (GitHub reports a number, Google a string), and
+// the replica's identity index matches on the string form.
+func sanitize(record json.RawMessage) (json.RawMessage, error) {
+	var user map[string]any
+	if err := decodeNumbers(record, &user); err != nil {
+		return nil, fmt.Errorf("decode user record: %w", err)
+	}
+	if identities, ok := user["identities"].([]any); ok {
+		for _, item := range identities {
+			if entry, ok := item.(map[string]any); ok {
+				for _, key := range credentialKeys {
+					delete(entry, key)
+				}
+				if id, ok := entry["user_id"]; ok {
+					if id == nil {
+						entry["user_id"] = ""
+					} else {
+						entry["user_id"] = fmt.Sprint(id)
+					}
+				}
+			}
+		}
+	}
+	out, err := json.Marshal(user)
+	if err != nil {
+		return nil, fmt.Errorf("encode user record: %w", err)
+	}
+	return out, nil
+}
+
+// parseSnapshot reads a stored or incoming user record. A nil record yields
+// the empty user.
+func parseSnapshot(record json.RawMessage) (snapshot, error) {
+	snap := snapshot{Profile: map[string]string{}}
+	if len(record) == 0 {
+		return snap, nil
+	}
+
+	var user rawUser
+	if err := decodeNumbers(record, &user); err != nil {
+		return snap, fmt.Errorf("decode user record: %w", err)
+	}
+
+	snap.Sub = user.UserID
+	snap.Username = user.Username
+	snap.Email = strings.TrimSpace(user.Email)
+	snap.EmailVerified = user.EmailVerified
+	snap.UpdatedAt = parseTime(user.UpdatedAt)
+	snap.DeletedAt = parseTime(user.DeletedAt)
+
+	for _, raw := range user.Identities {
+		item := identity{
+			Provider:   raw.Provider,
+			Connection: raw.Connection,
+			ID:         fmt.Sprint(raw.UserID),
+		}
+		if raw.ProfileData != nil {
+			item.Email = strings.TrimSpace(raw.ProfileData.Email)
+			item.EmailVerified = raw.ProfileData.EmailVerified
+		}
+		snap.Identities = append(snap.Identities, item)
+	}
+
+	for _, key := range profileKeys {
+		value, ok := user.UserMetadata[key]
+		if !ok {
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			continue
+		}
+		snap.Profile[key] = string(encoded)
+	}
+	return snap, nil
+}
+
+func parseTime(value string) time.Time {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed.UTC()
+}
+
+// authSubPrefix is the prefix of the subject of an account on the Auth0
+// database connection, which is the base account of an LF user.
+const authSubPrefix = "auth0|"
+
+// isBaseAccount reports whether the record is an account on the database
+// connection. Its subject is an Auth0 identifier for REST operations; the
+// LFID is the record's root username and is never read from the subject or
+// from an identity's user_id.
+func (s snapshot) isBaseAccount() bool {
+	return strings.HasPrefix(s.Sub, authSubPrefix)
+}
+
+// hasLFID reports whether the record is a base account with an LFID. Records
+// that are not, such as an orphaned social or passwordless account, are
+// replicated but never produce events.
+func (s snapshot) hasLFID() bool {
+	return s.isBaseAccount() && s.Username != ""
+}
+
+// missingLFID reports a base account that has no username, which is bad data.
+func (s snapshot) missingLFID() bool {
+	return s.isBaseAccount() && s.Username == ""
+}
+
+// verifiedEmails returns the verified addresses, keyed by lower-case address
+// and mapped to the address as stored.
+func (s snapshot) verifiedEmails() map[string]string {
+	emails := map[string]string{}
+	if s.EmailVerified && s.Email != "" {
+		emails[strings.ToLower(s.Email)] = s.Email
+	}
+	for _, item := range s.Identities {
+		if item.Connection == constants.EmailConnection && item.EmailVerified && item.Email != "" {
+			emails[strings.ToLower(item.Email)] = item.Email
+		}
+	}
+	return emails
+}
+
+// primaryEmail returns the primary address when it is verified, and the empty
+// string otherwise. The primary is verified when the record says so or when an
+// email-connection identity for the same address is verified.
+func (s snapshot) primaryEmail() string {
+	if s.Email == "" {
+		return ""
+	}
+	if s.EmailVerified {
+		return s.Email
+	}
+	for _, item := range s.Identities {
+		if item.Connection == constants.EmailConnection && item.EmailVerified && strings.EqualFold(item.Email, s.Email) {
+			return s.Email
+		}
+	}
+	return ""
+}
+
+// linkedIdentities returns the sign-in identities that are announced as
+// linked or unlinked, keyed by connection and ID. The database connection is
+// the account itself and the email connection is covered by the email events.
+func (s snapshot) linkedIdentities() map[string]identity {
+	linked := map[string]identity{}
+	for _, item := range s.Identities {
+		if item.Connection == constants.DatabaseConnection || item.Connection == constants.EmailConnection {
+			continue
+		}
+		linked[item.Connection+"\x00"+item.ID] = item
+	}
+	return linked
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
