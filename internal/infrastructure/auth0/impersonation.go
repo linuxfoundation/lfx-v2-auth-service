@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -412,6 +413,16 @@ func (f *impersonationFlow) ImpersonateUser(ctx context.Context, subjectToken, t
 		Body:    strings.NewReader(form.Encode()),
 	})
 	if err != nil && httpResp == nil {
+		// Auth0 refuses a denied exchange with a 4xx whose body names the reason,
+		// which the client reports as a bare status error. Surface that reason,
+		// so a missing target is not indistinguishable from any other denial.
+		if code := denialCode(httpclient.ResponseBody(err)); code != "" {
+			slog.WarnContext(ctx, "impersonation token exchange denied",
+				"error", code,
+				"target_user", redaction.RedactEmail(targetUser),
+			)
+			return "", fmt.Errorf("%s: token exchange denied", code)
+		}
 		return "", fmt.Errorf("token exchange request failed: %w", err)
 	}
 
@@ -435,6 +446,29 @@ func (f *impersonationFlow) ImpersonateUser(ctx context.Context, subjectToken, t
 
 	slog.DebugContext(ctx, "impersonation token exchange succeeded", "target_user", redaction.RedactEmail(targetUser))
 	return cteResp.AccessToken, nil
+}
+
+// denialCodePattern is the shape of an OAuth error code (for example
+// "target_user_not_found"). Only a value of this shape is trusted enough to
+// pass on, since the code is returned to callers and written to logs.
+var denialCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// denialCode returns the OAuth "error" code from a token endpoint refusal body,
+// or "" when the body has none or it is not a plain code. The body's
+// error_description is deliberately dropped: Auth0 echoes the submitted target
+// into it (for example "Target user '<value>' not found"), and the target is a
+// name or email that must not reach logs or a reply.
+func denialCode(body string) string {
+	var denial struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &denial); err != nil {
+		return ""
+	}
+	if !denialCodePattern.MatchString(denial.Error) {
+		return ""
+	}
+	return denial.Error
 }
 
 // buildClientAssertion creates a signed RS256 JWT for private key JWT auth (RFC 7523).
