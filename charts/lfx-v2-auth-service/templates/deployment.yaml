@@ -30,7 +30,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if or (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") .Values.provisioningConsumer.enabled }}
+      {{- if or (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") (include "lfx-v2-auth-service.eventsConsumerEnabled" .) }}
       serviceAccountName: {{ .Chart.Name }}
       {{- end }}
       containers:
@@ -59,7 +59,9 @@ spec:
           # with none of the RBAC, ServiceAccount or bucket it depends on.
           - name: PROVISIONING_CONSUMER_ENABLED
             value: {{ .Values.provisioningConsumer.enabled | quote }}
-          {{- if .Values.provisioningConsumer.enabled }}
+          {{- if include "lfx-v2-auth-service.eventsConsumerEnabled" . }}
+          # The name is technical debt: the cursor serves the replica as well as
+          # CDP provisioning, and is kept so the stored position survives.
           - name: PROVISIONING_CURSOR_BUCKET
             value: {{ .Values.nats.provisioning_cursor_kv_bucket.name | quote }}
           {{- end }}

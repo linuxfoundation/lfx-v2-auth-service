@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres/sqlcgen"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
@@ -218,9 +219,15 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 			if err != nil {
 				return err
 			}
-			event = &pendingEvent{Name: eventUserMerged, Data: map[string]any{
-				"merged_user": map[string]any{"sub": previous.Sub, "username": previous.Username},
-			}}
+			if survivor.hasLFID() {
+				event = &pendingEvent{Name: eventUserMerged, Data: map[string]any{
+					"merged_user": map[string]any{"sub": previous.Sub, "username": previous.Username},
+				}}
+			} else {
+				slog.WarnContext(ctx, "the surviving user of a merge has no LFID, no identity event is published for the merge",
+					"user_id", redaction.Redact(stored.MergedIntoSub.String),
+				)
+			}
 		} else {
 			event = &pendingEvent{Name: eventUserDeleted}
 		}
@@ -253,9 +260,10 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 
 // survivor reads the account a merge folded into. The event's envelope names
 // it, so a merge whose survivor is not in the replica yet is retried rather
-// than published without it.
+// than published without it. The row is locked so the merge event is queued
+// after any update to the survivor that is still committing.
 func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, sub string) (snapshot, error) {
-	row, err := queries.GetUser(ctx, sub)
+	row, err := queries.GetUserForUpdate(ctx, sub)
 	if err != nil {
 		return snapshot{}, fmt.Errorf("read the surviving user of a merge: %w", err)
 	}
@@ -267,6 +275,7 @@ func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, sub st
 		return snapshot{}, fmt.Errorf("read the surviving user record: %w", err)
 	}
 	survivor.Sub = row.Sub
+	survivor.anyBase = a.anyBaseAccount
 	return survivor, nil
 }
 
@@ -294,7 +303,13 @@ func (a *Applier) MarkMerge(ctx context.Context, from, into string) error {
 	if from == "" || into == "" || from == into {
 		return errs.NewValidation("a merge needs two different user IDs")
 	}
-	rows, err := sqlcgen.New(a.db).MarkMergeInProgress(ctx, sqlcgen.MarkMergeInProgressParams{
+	queries := sqlcgen.New(a.db)
+	for _, sub := range []string{from, into} {
+		if err := a.requireLiveBaseAccount(ctx, queries, sub); err != nil {
+			return err
+		}
+	}
+	rows, err := queries.MarkMergeInProgress(ctx, sqlcgen.MarkMergeInProgressParams{
 		Sub: from, MergedIntoSub: pgtype.Text{String: into, Valid: true},
 	})
 	if err != nil {
@@ -302,6 +317,30 @@ func (a *Applier) MarkMerge(ctx context.Context, from, into string) error {
 	}
 	if rows == 0 {
 		return errs.NewNotFound("user to merge was not found")
+	}
+	return nil
+}
+
+// requireLiveBaseAccount fails unless the replica holds a live base account
+// with an LFID for the subject, which is what a merge event can name.
+func (a *Applier) requireLiveBaseAccount(ctx context.Context, queries *sqlcgen.Queries, sub string) error {
+	row, err := queries.GetUser(ctx, sub)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errs.NewNotFound("user to merge was not found")
+	}
+	if err != nil {
+		return fmt.Errorf("read user to merge: %w", err)
+	}
+	if row.DeletedAt.Valid || row.UserData == nil {
+		return errs.NewNotFound("user to merge was not found")
+	}
+	user, err := parseSnapshot(row.UserData)
+	if err != nil {
+		return fmt.Errorf("read user record to merge: %w", err)
+	}
+	user.anyBase = a.anyBaseAccount
+	if !user.hasLFID() {
+		return errs.NewValidation("user to merge is not an account with an LFID")
 	}
 	return nil
 }
@@ -322,7 +361,12 @@ func firstTime(times ...time.Time) time.Time {
 // SubByUsername returns the subject of the live account with the username. It
 // reports false when the replica holds none.
 func (a *Applier) SubByUsername(ctx context.Context, username string) (string, bool, error) {
-	row, err := sqlcgen.New(a.db).FindUserByUsername(ctx, username)
+	params := sqlcgen.FindUserByUsernameParams{Username: username}
+	if !a.anyBaseAccount {
+		params.SubPrefix = authSubPrefix
+		params.Connection = constants.DatabaseConnection
+	}
+	row, err := sqlcgen.New(a.db).FindUserByUsername(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}

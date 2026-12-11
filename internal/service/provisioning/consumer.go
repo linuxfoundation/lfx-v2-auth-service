@@ -101,7 +101,8 @@ const forbiddenRetryInterval = 5 * time.Minute
 // park provisioning for longer than this.
 const maxRateLimitWait = 5 * time.Minute
 
-// Consumer reads the Auth0 events stream and provisions the users it names.
+// Consumer reads the Auth0 events stream, applies the users it names to the
+// user replica, and, when a provisioner is set, provisions them in CDP.
 //
 // Exactly one replica may run it. The stream has no competing-consumer
 // semantics: every connection receives every event, so a second reader
@@ -160,7 +161,8 @@ func WithEventsClient(client auth0.EventsClient) ConsumerOption {
 	return func(c *Consumer) { c.events = client }
 }
 
-// WithProvisioner sets the orchestrator each event is handed to.
+// WithProvisioner sets the orchestrator each event is handed to. It is
+// optional: without one the consumer only feeds the user replica.
 func WithProvisioner(orchestrator Orchestrator) ConsumerOption {
 	return func(c *Consumer) { c.provisioner = orchestrator }
 }
@@ -214,8 +216,8 @@ func NewConsumer(options ...ConsumerOption) (*Consumer, error) {
 	switch {
 	case consumer.events == nil:
 		return nil, errs.NewValidation("an events client is required")
-	case consumer.provisioner == nil:
-		return nil, errs.NewValidation("a provisioning orchestrator is required")
+	case consumer.provisioner == nil && consumer.replica == nil:
+		return nil, errs.NewValidation("a user replica or a provisioning orchestrator is required")
 	case consumer.offsets == nil:
 		return nil, errs.NewValidation("an offset store is required")
 	}
@@ -478,7 +480,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 		"data_keys", topLevelKeys(message.Data),
 	)
 
-	event, user, err := provisionRequest(message)
+	event, record, err := parseStreamRecord(message.Data)
 	if err != nil {
 		// Re-reading the same bytes cannot help, so move past it rather than
 		// reconnecting onto the same failure.
@@ -491,11 +493,24 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 	}
 
 	if c.replica != nil {
-		if err := c.applyReplica(ctx, message, event); err != nil {
+		if err := c.applyReplica(ctx, message, event, record); err != nil {
 			return err
 		}
 	}
-	if event.Type == EventTypeUserDeleted {
+	if c.provisioner == nil || event.Type == EventTypeUserDeleted {
+		return c.advance(ctx, message.Offset)
+	}
+
+	// Only provisioning reads the typed record, so a record that does not fit
+	// it is skipped for provisioning alone; the replica has already stored it.
+	user, err := decodeEventUser(record)
+	if err != nil {
+		slog.WarnContext(ctx, "skipping provisioning for an Auth0 event that does not match the expected user shape",
+			"error", err,
+			"event_id", event.ID,
+			"event_type", event.Type,
+		)
+		c.count(ctx, event, "", "rejected")
 		return c.advance(ctx, message.Offset)
 	}
 
@@ -595,23 +610,14 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 // recovers from the user's next event and a poisoned event must not wedge the
 // stream for everyone behind it. It returns nil when the event is dropped or
 // applied, and the error when the connection should end.
-func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event) error {
-	record, err := userRecord(message.Data)
-	if err != nil {
-		slog.WarnContext(ctx, "skipping an Auth0 event the replica cannot read",
-			"error", err,
-			"event_id", event.ID,
-		)
-		return nil
-	}
-
+func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
 	kind := userreplica.KindUpsert
 	if event.Type == EventTypeUserDeleted {
 		kind = userreplica.KindDelete
 	}
 	eventTime, _ := time.Parse(time.RFC3339Nano, event.Time)
 
-	err = c.replica.Apply(ctx, userreplica.Change{Kind: kind, Record: record, EventTime: eventTime})
+	err := c.replica.Apply(ctx, userreplica.Change{Kind: kind, Record: record, EventTime: eventTime})
 	if err == nil {
 		return nil
 	}
@@ -795,10 +801,6 @@ func (c *Consumer) count(ctx context.Context, event Event, userID, outcome strin
 		"user_id", redaction.Redact(userID),
 		"outcome", outcome,
 	)
-}
-
-func provisionRequest(message auth0.EventMessage) (Event, EventUser, error) {
-	return ParseStreamMessage(message.Data)
 }
 
 // topLevelKeys returns the top-level keys of a JSON object, or nil when the

@@ -141,9 +141,9 @@ func TestPopulationWalker(t *testing.T) {
 	}
 	rangeOf := func(lower, upper string) string {
 		if upper == "*" {
-			return fmt.Sprintf("%s AND updated_at:[%s TO *]", holderQuery, lower)
+			return fmt.Sprintf("(%s) AND updated_at:[%s TO *]", holderQuery, lower)
 		}
-		return fmt.Sprintf("%s AND updated_at:[%s TO %s}", holderQuery, lower, upper)
+		return fmt.Sprintf("(%s) AND updated_at:[%s TO %s}", holderQuery, lower, upper)
 	}
 
 	t.Run("walks with updated_at bounds and deduplicates overlap", func(t *testing.T) {
@@ -214,8 +214,8 @@ func TestPopulationWalker(t *testing.T) {
 		for i := range tiePage {
 			tiePage[i] = holder(fmt.Sprintf("tie-%03d", i), tie)
 		}
-		drain := fmt.Sprintf("%s AND updated_at:[%s TO %s]", holderQuery, tie, tie)
-		pastTie := fmt.Sprintf("%s AND updated_at:{%s TO %s}", holderQuery, tie, windowEnd)
+		drain := fmt.Sprintf("(%s) AND updated_at:[%s TO %s]", holderQuery, tie, tie)
+		pastTie := fmt.Sprintf("(%s) AND updated_at:{%s TO %s}", holderQuery, tie, windowEnd)
 
 		server, queries := queryLog(t, func(q string, w http.ResponseWriter) {
 			switch q {

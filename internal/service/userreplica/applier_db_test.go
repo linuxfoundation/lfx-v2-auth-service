@@ -79,7 +79,11 @@ func TestApplierLifecycle(t *testing.T) {
 	a, db := testDB(t)
 	ctx := context.Background()
 	rec := func(sub, user, updated, extra string) string {
-		return `{"user_id":"` + sub + `","username":"` + user + `","email":"` + user + `@x.com","email_verified":true,"updated_at":"` + updated + `","identities":[` + extra + `]}`
+		sep := ""
+		if extra != "" {
+			sep = ","
+		}
+		return `{"user_id":"` + sub + `","username":"` + user + `","email":"` + user + `@x.com","email_verified":true,"updated_at":"` + updated + `","identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"` + user + `"}` + sep + extra + `]}`
 	}
 
 	upsert(t, a, rec("auth0|1", "one", "2026-01-02T00:00:00Z", ""))
