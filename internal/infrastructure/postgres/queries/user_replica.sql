@@ -98,6 +98,20 @@ WHERE user_data -> 'identities' @> jsonb_build_array(
 SELECT * FROM user_replica
 WHERE user_replica_verified_emails(user_data) @> ARRAY[lower(sqlc.arg(email)::text)];
 
+-- A base account is the Auth0 user whose root identity, identities[0], is the
+-- database connection and whose user_id is the username. Social and other
+-- accounts can carry the same username and must not match. An empty
+-- sub_prefix and connection disable those checks, for providers whose accounts
+-- are not shaped that way.
 -- name: FindUserByUsername :one
 SELECT * FROM user_replica
-WHERE user_data ->> 'username' = sqlc.arg(username)::text AND user_data IS NOT NULL;
+WHERE user_data ->> 'username' = sqlc.arg(username)::text
+  AND user_data IS NOT NULL
+  AND starts_with(user_data ->> 'user_id', sqlc.arg(sub_prefix)::text)
+  AND (
+    sqlc.arg(connection)::text = ''
+    OR (
+      user_data #>> '{identities,0,connection}' = sqlc.arg(connection)::text
+      AND user_data #>> '{identities,0,user_id}' = sqlc.arg(username)::text
+    )
+  );

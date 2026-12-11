@@ -51,14 +51,6 @@ type EventIdentity struct {
 	Provider   string `json:"provider"`
 }
 
-// eventData accommodates the two shapes an event's `data` may take: the user
-// nested under `object` (or `user`), or inlined directly.
-type eventData struct {
-	Object *EventUser `json:"object"`
-	User   *EventUser `json:"user"`
-	EventUser
-}
-
 // Event types this handler acts on. There is no `user.verified` type — the
 // verification click surfaces as a `user.updated`, which is the assumption the
 // delivery logging exists to confirm.
@@ -81,45 +73,91 @@ type streamMessage struct {
 // tolerance exists because the exact shape has not been confirmed against a
 // live tenant.
 func ParseStreamMessage(raw []byte) (Event, EventUser, error) {
-	var message streamMessage
-	if err := json.Unmarshal(raw, &message); err == nil && len(message.Event) > 0 {
-		return ParseEvent(message.Event)
-	}
-	return ParseEvent(raw)
+	return ParseEvent(unwrapStreamMessage(raw))
 }
 
-// ParseEvent decodes an Auth0 event body.
+// ParseEvent decodes an Auth0 event body, including the typed user record the
+// provisioning flow reads.
 //
 // A parse failure is permanent: the same bytes will not parse on a retry, so
 // the caller advances past the message rather than reconnecting onto it.
 func ParseEvent(raw []byte) (Event, EventUser, error) {
+	event, record, err := splitEvent(raw)
+	if err != nil {
+		return event, EventUser{}, err
+	}
+	user, err := decodeEventUser(record)
+	return event, user, err
+}
+
+// unwrapStreamMessage returns the event inside the stream envelope, or the
+// payload itself when it carries no envelope.
+func unwrapStreamMessage(raw []byte) []byte {
+	var message streamMessage
+	if err := json.Unmarshal(raw, &message); err == nil && len(message.Event) > 0 {
+		return message.Event
+	}
+	return raw
+}
+
+// parseStreamRecord decodes a stream payload into its event and the raw user
+// record, without reading any field of the record beyond its user_id. The user
+// replica stores the record whole, so what only provisioning reads must not
+// decide whether the replica sees an event.
+func parseStreamRecord(raw []byte) (Event, json.RawMessage, error) {
+	return splitEvent(unwrapStreamMessage(raw))
+}
+
+// splitEvent decodes an event body and locates its user record, which Auth0
+// nests under `object` or `user` or inlines directly in `data`. The record
+// must carry a user_id.
+func splitEvent(raw []byte) (Event, json.RawMessage, error) {
 	var event Event
 	if err := json.Unmarshal(raw, &event); err != nil {
-		return Event{}, EventUser{}, errs.NewValidation("event payload is not valid JSON")
+		return Event{}, nil, errs.NewValidation("event payload is not valid JSON")
 	}
 
 	if len(event.Data) == 0 {
-		return event, EventUser{}, errs.NewValidation("event payload carries no data")
+		return event, nil, errs.NewValidation("event payload carries no data")
 	}
 
-	var data eventData
-	if err := json.Unmarshal(event.Data, &data); err != nil {
-		return event, EventUser{}, errs.NewValidation("event data is not a JSON object")
+	var nested struct {
+		Object json.RawMessage `json:"object"`
+		User   json.RawMessage `json:"user"`
+	}
+	if err := json.Unmarshal(event.Data, &nested); err != nil {
+		return event, nil, errs.NewValidation("event data is not a JSON object")
 	}
 
-	user := data.EventUser
-	switch {
-	case data.Object != nil && strings.TrimSpace(data.Object.UserID) != "":
-		user = *data.Object
-	case data.User != nil && strings.TrimSpace(data.User.UserID) != "":
-		user = *data.User
+	record := event.Data
+	for _, candidate := range []json.RawMessage{nested.Object, nested.User} {
+		if hasUserID(candidate) {
+			record = candidate
+			break
+		}
 	}
-
-	if strings.TrimSpace(user.UserID) == "" {
-		return event, EventUser{}, errs.NewValidation("event data carries no user_id")
+	if !hasUserID(record) {
+		return event, nil, errs.NewValidation("event data carries no user_id")
 	}
+	return event, record, nil
+}
 
-	return event, user, nil
+// hasUserID reports whether the JSON object carries a non-blank user_id.
+func hasUserID(record json.RawMessage) bool {
+	var probe struct {
+		UserID string `json:"user_id"`
+	}
+	return len(record) > 0 && json.Unmarshal(record, &probe) == nil && strings.TrimSpace(probe.UserID) != ""
+}
+
+// decodeEventUser reads the fields the provisioning flow needs from a user
+// record. It fails when one of them has an unexpected type.
+func decodeEventUser(record json.RawMessage) (EventUser, error) {
+	var user EventUser
+	if err := json.Unmarshal(record, &user); err != nil {
+		return EventUser{}, errs.NewValidation("event user record does not match the expected shape")
+	}
+	return user, nil
 }
 
 // ToRequest maps an event's user record onto a provisioning request.
@@ -159,34 +197,4 @@ func (u EventUser) hasDatabaseIdentity() bool {
 		return strings.HasPrefix(u.UserID, "auth0|")
 	}
 	return false
-}
-
-// userRecord returns the user record an event carries, as the raw JSON Auth0
-// sent, so the replica can store it whole.
-func userRecord(raw []byte) (json.RawMessage, error) {
-	body := json.RawMessage(raw)
-	var message streamMessage
-	if err := json.Unmarshal(raw, &message); err == nil && len(message.Event) > 0 {
-		body = message.Event
-	}
-
-	var event Event
-	if err := json.Unmarshal(body, &event); err != nil || len(event.Data) == 0 {
-		return nil, errs.NewValidation("event payload carries no data")
-	}
-
-	var nested struct {
-		Object json.RawMessage `json:"object"`
-		User   json.RawMessage `json:"user"`
-	}
-	if err := json.Unmarshal(event.Data, &nested); err != nil {
-		return nil, errs.NewValidation("event data is not a JSON object")
-	}
-	for _, candidate := range []json.RawMessage{nested.Object, nested.User} {
-		var probe EventUser
-		if len(candidate) > 0 && json.Unmarshal(candidate, &probe) == nil && strings.TrimSpace(probe.UserID) != "" {
-			return candidate, nil
-		}
-	}
-	return event.Data, nil
 }

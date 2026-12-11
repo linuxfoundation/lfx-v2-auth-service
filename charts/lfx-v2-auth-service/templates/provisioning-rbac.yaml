@@ -1,9 +1,11 @@
 # Copyright The Linux Foundation and each contributor to LFX.
 # SPDX-License-Identifier: MIT
 
-# Lets the replicas elect one reader for the Auth0 events stream. Separate from
-# the Authelia role, which is gated on a different repository type.
-{{- if .Values.provisioningConsumer.enabled }}
+# Lets the replicas elect one reader for the Auth0 events stream, which feeds
+# the user replica and CDP provisioning. Separate from the Authelia role, which
+# is gated on a different repository type. The "provisioning" in the names is
+# technical debt, kept so the stored Lease and bucket stay valid.
+{{- if include "lfx-v2-auth-service.eventsConsumerEnabled" . }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

@@ -106,6 +106,12 @@ cluster), `cluster+database` (also renders the Cluster), or `external` (an
 existing Secret, as in all deployed environments). For local development
 without Kubernetes, `make db-local` starts a throwaway Postgres.
 
+When a database is configured it is required: the service fails to start if it
+cannot connect or migrate, and `/readyz` fails while the database does not
+answer. With the Auth0 user repository, a configured database also starts the
+Auth0 events consumer, which keeps the replica current; CDP provisioning is
+added only when `PROVISIONING_CONSUMER_ENABLED` is `true`.
+
 ##### Auth0 Configuration
 
 The Auth0 integration can be configured using environment variables:

@@ -53,13 +53,16 @@ service:
   # port is the service port
   port: 8080
 
-# provisioningConsumer reads the Auth0 events stream and provisions CDP members
-# for newly verified users. Opt-in, and it adds no inbound surface: the service
-# opens the connection to Auth0.
+# provisioningConsumer enables the CDP side effects of the Auth0 events
+# consumer: provisioning CDP members for newly verified users. Opt-in.
 #
-# The stream fans out rather than load balancing, so only the replica holding
-# the Lease reads it. The others stand by, and the RBAC below is what lets them
-# compete for it.
+# The consumer itself runs whenever a database is configured, because it keeps
+# the user replica current, and with this flag it also provisions. It adds no
+# inbound surface: the service opens the connection to Auth0. The stream fans
+# out rather than load balancing, so only the replica holding the Lease reads
+# it. The others stand by, and the RBAC is what lets them compete for it. The
+# "provisioning" in the Lease, bucket and env var names is technical debt,
+# kept so the stored position survives.
 provisioningConsumer:
   enabled: false
 
@@ -178,7 +181,8 @@ nats:
     ttl: 5m
 
   # provisioning_cursor_kv_bucket holds the Auth0 events stream position.
-  # Created only when provisioningConsumer.enabled is true.
+  # Created whenever the events consumer runs. The "provisioning" in the name
+  # is technical debt: the cursor serves the user replica as well as CDP.
   provisioning_cursor_kv_bucket:
     # creation is a boolean to determine if the KV bucket should be created via the helm chart.
     # set it to false if you want to use an existing KV bucket.

@@ -26,11 +26,31 @@ func (q *Queries) DeletePublishedOutboxEvents(ctx context.Context, publishedAt p
 
 const findUserByUsername = `-- name: FindUserByUsername :one
 SELECT sub, updated_at, user_data, deleted_at, merged_into_sub, merged_username, merge_in_progress, created_at FROM user_replica
-WHERE user_data ->> 'username' = $1::text AND user_data IS NOT NULL
+WHERE user_data ->> 'username' = $1::text
+  AND user_data IS NOT NULL
+  AND starts_with(user_data ->> 'user_id', $2::text)
+  AND (
+    $3::text = ''
+    OR (
+      user_data #>> '{identities,0,connection}' = $3::text
+      AND user_data #>> '{identities,0,user_id}' = $1::text
+    )
+  )
 `
 
-func (q *Queries) FindUserByUsername(ctx context.Context, username string) (UserReplica, error) {
-	row := q.db.QueryRow(ctx, findUserByUsername, username)
+type FindUserByUsernameParams struct {
+	Username   string
+	SubPrefix  string
+	Connection string
+}
+
+// A base account is the Auth0 user whose root identity, identities[0], is the
+// database connection and whose user_id is the username. Social and other
+// accounts can carry the same username and must not match. An empty
+// sub_prefix and connection disable those checks, for providers whose accounts
+// are not shaped that way.
+func (q *Queries) FindUserByUsername(ctx context.Context, arg FindUserByUsernameParams) (UserReplica, error) {
+	row := q.db.QueryRow(ctx, findUserByUsername, arg.Username, arg.SubPrefix, arg.Connection)
 	var i UserReplica
 	err := row.Scan(
 		&i.Sub,

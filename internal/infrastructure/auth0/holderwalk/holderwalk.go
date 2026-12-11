@@ -71,7 +71,7 @@ func (s walkSpec) with(clause string) string {
 	if s.query == "" {
 		return clause
 	}
-	return s.query + " AND " + clause
+	return "(" + s.query + ") AND " + clause
 }
 
 // walkRow is one search result: the fields the walk pages on, and the whole

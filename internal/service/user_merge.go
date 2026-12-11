@@ -55,6 +55,15 @@ func (m *messageHandlerOrchestrator) NotifyUserMerge(ctx context.Context, msg po
 			)
 			return reply(api.UserMergeNotifyResponse{Error: api.ErrUserNotFound})
 		}
+		var validation errs.Validation
+		if errors.As(err, &validation) {
+			slog.InfoContext(ctx, "user merge notification",
+				"outcome", "invalid",
+				"from_user_id", redaction.Redact(request.FromUserID),
+				"to_user_id", redaction.Redact(request.ToUserID),
+			)
+			return reply(api.UserMergeNotifyResponse{Error: api.ErrInvalidRequest})
+		}
 		slog.ErrorContext(ctx, "user merge notification", "outcome", "unavailable", "error", err)
 		return reply(api.UserMergeNotifyResponse{Error: api.ErrMergeUnavailable})
 	}

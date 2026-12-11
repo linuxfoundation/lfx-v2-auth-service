@@ -45,9 +45,11 @@ or, on failure:
 { "success": false, "error": "user not found" }
 ```
 
-Errors are an invalid request, a `from_user_id` that the user replica does not
-hold, and `user merge notification is unavailable` when the service has no
-user replica or the notification could not be recorded.
+Errors are an invalid request (including a `from_user_id` or `to_user_id` that
+is not a base account with an LFID), a `from_user_id` that the user replica
+does not hold, and `user merge notification is unavailable` when the service
+has no user replica or the notification could not be recorded. The surviving
+account must also exist in the replica.
 
 ### Effect
 
