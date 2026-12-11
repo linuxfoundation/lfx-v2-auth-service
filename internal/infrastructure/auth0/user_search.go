@@ -181,7 +181,7 @@ func (s *userSearch) SearchUsers(ctx context.Context, subjectToken, query string
 		}
 	}
 
-	results := rankUserSearchResults(toUserSearchResults(users), terms)
+	results := rankUserSearchResults(toImpersonationTargets(users), terms)
 	if len(results) > limit {
 		results = results[:limit]
 	}
@@ -587,24 +587,55 @@ func buildExactUsernameQuery(term string) string {
 // that have an LFID: a Username-Password-Authentication identity, which is what
 // impersonation resolves.
 func toUserSearchResults(users []Auth0User) []model.UserSearchResult {
+	return mapUserSearchResults(users, lfidUsername)
+}
+
+// toImpersonationTargets maps Auth0 users to the people the impersonation
+// picker offers. Unlike toUserSearchResults, the username is the account's
+// root username, which is what the LFX access token carries as its username
+// claim and what the impersonation exchange matches first. The database
+// identity's user_id can differ from it, for example for a legacy username
+// that holds a space, so offering the user_id would name a different value
+// than the one the platform calls the username. An account with no root
+// username falls back to its LFID, and one with no LFID is left out.
+func toImpersonationTargets(users []Auth0User) []model.UserSearchResult {
+	return mapUserSearchResults(users, func(user *Auth0User) string {
+		lfid := lfidUsername(user)
+		if lfid == "" {
+			return ""
+		}
+		if root := strings.TrimSpace(user.Username); root != "" {
+			return root
+		}
+		return lfid
+	})
+}
+
+// lfidUsername returns the LFID held in the user_id of the account's database
+// identity, or "" when it has none. The root username is not used: for a
+// linked account whose primary is another connection it can be that
+// connection's username, which does not identify the LFID account. A database
+// identity with no usable user_id yields "".
+func lfidUsername(user *Auth0User) string {
+	for _, identity := range user.Identities {
+		if identity.Connection != constants.Auth0UsernamePasswordConnection {
+			continue
+		}
+		if id := databaseIdentityUsername(identity.UserID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// mapUserSearchResults maps users to results using usernameOf for the username,
+// and leaves out an account for which it returns "".
+func mapUserSearchResults(users []Auth0User, usernameOf func(*Auth0User) string) []model.UserSearchResult {
 	results := make([]model.UserSearchResult, 0, len(users))
 	for i := range users {
 		user := &users[i]
 
-		// The LFID is the user_id of the database identity. The root username is
-		// never used: for a linked account whose primary is another connection it
-		// can be that connection's username, which does not identify the LFID
-		// account. A database identity with no usable user_id leaves the account out.
-		username := ""
-		for _, identity := range user.Identities {
-			if identity.Connection != constants.Auth0UsernamePasswordConnection {
-				continue
-			}
-			if id := databaseIdentityUsername(identity.UserID); id != "" {
-				username = id
-				break
-			}
-		}
+		username := usernameOf(user)
 		if username == "" {
 			continue
 		}

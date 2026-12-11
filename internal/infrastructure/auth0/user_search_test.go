@@ -670,3 +670,38 @@ func TestSearchUsers_LogsUpstreamStatusWithoutQuery(t *testing.T) {
 		t.Errorf("logs must not contain the searched text:\n%s", got)
 	}
 }
+
+// The impersonation picker offers the root username, which is what the token's
+// username claim carries, and only falls back to the LFID when there is none.
+func TestToImpersonationTargets(t *testing.T) {
+	users := []Auth0User{
+		// Legacy username with a space: the LFID is an unrelated generated id.
+		{UserID: "auth0|a", Username: "Jane Q Public", Name: "Jane Q Public", Email: "jane@example.com", EmailVerified: true, Identities: []Auth0Identity{lfidIdentity("Zx3kQ9mT7vLp2RwN8sYb")}},
+		// Ordinary account: root username and LFID agree.
+		{UserID: "auth0|b", Username: "bob", Name: "Bob B", Identities: []Auth0Identity{lfidIdentity("bob")}},
+		// Root username blank: falls back to the LFID.
+		{UserID: "auth0|c", Username: "   ", Name: "Carol C", Identities: []Auth0Identity{lfidIdentity("carol")}},
+		// Root username is trimmed.
+		{UserID: "auth0|d", Username: "  dave  ", Identities: []Auth0Identity{lfidIdentity("dave")}},
+		// No LFID (social only): dropped even though it has a root username.
+		{UserID: "github|e", Username: "erin", Identities: []Auth0Identity{{Connection: "github", UserID: "123"}}},
+		// Database identity without a usable user_id: dropped.
+		{UserID: "auth0|f", Username: "frank", Identities: []Auth0Identity{lfidIdentity("")}},
+	}
+
+	got := toImpersonationTargets(users)
+	want := []model.UserSearchResult{
+		{UserID: "auth0|a", Username: "Jane Q Public", Name: "Jane Q Public", Email: "jane@example.com"},
+		{UserID: "auth0|b", Username: "bob", Name: "Bob B"},
+		{UserID: "auth0|c", Username: "carol", Name: "Carol C"},
+		{UserID: "auth0|d", Username: "dave"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d results %+v, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("result %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
