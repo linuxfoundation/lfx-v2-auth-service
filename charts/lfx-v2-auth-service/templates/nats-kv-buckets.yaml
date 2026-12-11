@@ -47,9 +47,12 @@ spec:
 {{- end }}
 ---
 # Holds one value: how far the consumer has read into the Auth0 events stream.
+# The consumer feeds the user replica as well as CDP provisioning; the
+# "provisioning" in the name is technical debt, kept so the stored position
+# survives.
 # Losing it costs a replay bounded by PROVISIONING_REPLAY_WINDOW, not lost
 # users, so it is kept on uninstall but is not precious.
-{{- if and .Values.nats.provisioning_cursor_kv_bucket.creation .Values.provisioningConsumer.enabled }}
+{{- if and .Values.nats.provisioning_cursor_kv_bucket.creation (include "lfx-v2-auth-service.eventsConsumerEnabled" .) }}
 apiVersion: jetstream.nats.io/v1beta2
 kind: KeyValue
 metadata:

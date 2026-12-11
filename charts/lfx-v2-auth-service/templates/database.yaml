@@ -1,0 +1,38 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+{{- $mode := .Values.database.mode }}
+{{- if or (eq $mode "database") (eq $mode "cluster+database") }}
+{{- $clusterName := required (printf "database.cloudNativePG.clusterName is required when database.mode=%q (got empty)" $mode) .Values.database.cloudNativePG.clusterName }}
+{{- $databaseName := required (printf "database.cloudNativePG.databaseName is required when database.mode=%q (got empty)" $mode) .Values.database.cloudNativePG.databaseName }}
+{{- if eq $mode "cluster+database" }}
+---
+# CloudNativePG Cluster provisioned by this chart (mode: cluster+database).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $clusterName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  instances: {{ .Values.database.cloudNativePG.cluster.instances }}
+  storage:
+    size: {{ .Values.database.cloudNativePG.cluster.storage.size }}
+{{- end }}
+---
+# CloudNativePG Database CR: runs CREATE DATABASE <databaseName> OWNER app on
+# the referenced Cluster. metadata.name is a DNS-1123 label, so underscores in
+# the database name are replaced with dashes there.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ $databaseName | replace "_" "-" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  name: {{ $databaseName }}
+  owner: app
+  cluster:
+    name: {{ $clusterName }}
+{{- end }}

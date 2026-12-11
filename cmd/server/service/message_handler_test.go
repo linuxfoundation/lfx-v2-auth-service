@@ -54,6 +54,10 @@ func (okMessageHandler) SearchUserAccounts(context.Context, port.TransportMessen
 	return okReply()
 }
 
+func (okMessageHandler) NotifyUserMerge(context.Context, port.TransportMessenger) ([]byte, error) {
+	return okReply()
+}
+
 func (okMessageHandler) EmailToUsername(context.Context, port.TransportMessenger) ([]byte, error) {
 	return okReply()
 }
@@ -129,7 +133,7 @@ func TestEverySubscribedSubjectHasAHandler(t *testing.T) {
 		})
 	}
 
-	require.Len(t, subscriptions, 19)
+	require.Len(t, subscriptions, 20)
 	require.Contains(t, subscriptions, constants.UserAccountReadSubject)
 	require.Contains(t, subscriptions, constants.UserAccountSearchSubject)
 }

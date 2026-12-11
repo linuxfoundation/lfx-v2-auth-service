@@ -27,6 +27,7 @@ import (
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/provisioning"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
 )
@@ -304,19 +305,31 @@ func newEmailVerifiedAnnouncer(ctx context.Context, auth0Config auth0.Config) pr
 	return announcer
 }
 
-// startProvisioningConsumer reads the Auth0 events stream on one replica.
+// startEventsConsumer reads the Auth0 events stream on one replica. It keeps
+// the user replica current when there is one, and also provisions CDP members
+// when PROVISIONING_CONSUMER_ENABLED is true. Without either it does not start.
 //
 // The stream fans out rather than load balancing — every connection receives
 // every event — so the consumer runs under a lease and the replicas that do
 // not hold it stand by.
-func startProvisioningConsumer(ctx context.Context) {
-	if os.Getenv(constants.ProvisioningConsumerEnabledEnvKey) != "true" {
+//
+// The "provisioning" in the lease, offset bucket and environment variable names
+// is technical debt: they predate the replica and are kept so the stored
+// stream position survives.
+func startEventsConsumer(ctx context.Context, replica *userReplica) {
+	provisioningEnabled := os.Getenv(constants.ProvisioningConsumerEnabledEnvKey) == "true"
+	if replica == nil && !provisioningEnabled {
 		slog.InfoContext(ctx, "Auth0 events consumer is disabled")
 		return
 	}
 
-	orchestrator := newProvisioningOrchestrator(ctx)
-	if orchestrator == nil {
+	// CDP provisioning is optional. When it is enabled but cannot be built,
+	// the consumer still feeds the replica.
+	var orchestrator provisioning.Orchestrator
+	if provisioningEnabled {
+		orchestrator = newProvisioningOrchestrator(ctx)
+	}
+	if orchestrator == nil && replica == nil {
 		return
 	}
 
@@ -348,8 +361,12 @@ func startProvisioningConsumer(ctx context.Context) {
 	}
 
 	// The announcer is optional: if it cannot be built the consumer still
-	// provisions, and only the user_email_verified event is lost.
-	announcer := newEmailVerifiedAnnouncer(ctx, announcerConfig)
+	// provisions, and only the user_email_verified event is lost. It belongs
+	// to the CDP flow, so a replica-only consumer has none.
+	var announcer provisioning.Announcer
+	if orchestrator != nil {
+		announcer = newEmailVerifiedAnnouncer(ctx, announcerConfig)
+	}
 
 	lease := k8s.LeaseConfig{
 		Name:      constants.LeaseNameProvisioningConsumer,
@@ -368,13 +385,22 @@ func startProvisioningConsumer(ctx context.Context) {
 			return
 		}
 
-		consumer, err := provisioning.NewConsumer(
+		consumerOptions := []provisioning.ConsumerOption{
 			provisioning.WithEventsClient(eventsClient),
-			provisioning.WithProvisioner(orchestrator),
-			provisioning.WithAnnouncer(announcer),
 			provisioning.WithOffsetStore(offsets),
 			provisioning.WithReplayWindow(provisioningReplayWindow(ctx)),
-		)
+		}
+		if orchestrator != nil {
+			consumerOptions = append(consumerOptions,
+				provisioning.WithProvisioner(orchestrator),
+				provisioning.WithAnnouncer(announcer),
+			)
+		}
+		if replica != nil {
+			consumerOptions = append(consumerOptions, provisioning.WithReplica(replica.applier))
+		}
+
+		consumer, err := provisioning.NewConsumer(consumerOptions...)
 		if err != nil {
 			slog.ErrorContext(ctx, "failed to create the Auth0 events consumer", "error", err)
 			return
@@ -386,7 +412,8 @@ func startProvisioningConsumer(ctx context.Context) {
 	}()
 }
 
-// provisioningCursorBucket is the offset bucket name the chart rendered.
+// provisioningCursorBucket is the offset bucket name the chart rendered. The name is
+// technical debt: the cursor serves the user replica as well as CDP.
 func provisioningCursorBucket() string {
 	if name := strings.TrimSpace(os.Getenv(constants.ProvisioningCursorBucketEnvKey)); name != "" {
 		return name
@@ -505,6 +532,7 @@ func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[stri
 		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
 		constants.UserAccountReadSubject:              messageHandlerService.HandleMessage,
 		constants.UserAccountSearchSubject:            messageHandlerService.HandleMessage,
+		constants.UserMergeNotifySubject:              messageHandlerService.HandleMessage,
 	}
 }
 
@@ -517,6 +545,19 @@ func QueueSubscriptions(ctx context.Context) error {
 
 	userReaderWriter := newUserReaderWriter(ctx)
 
+	var replicaOpts []userreplica.ApplierOption
+	if os.Getenv(constants.UserRepositoryTypeEnvKey) == constants.UserRepositoryTypeAuthelia {
+		replicaOpts = append(replicaOpts, userreplica.WithAnyBaseAccount())
+	}
+	replica, err := newUserReplica(ctx, replicaOpts...)
+	if err != nil {
+		return fmt.Errorf("user replica: %w", err)
+	}
+	activeReplica = replica
+	if replica != nil && len(replicaOpts) > 0 {
+		userReaderWriter = userreplica.NewMirror(userReaderWriter, replica.applier)
+	}
+
 	opts := []service.MessageHandlerOrchestratorOption{
 		service.WithUserWriterForMessageHandler(userReaderWriter),
 		service.WithUserReaderForMessageHandler(userReaderWriter),
@@ -525,6 +566,13 @@ func QueueSubscriptions(ctx context.Context) error {
 		service.WithIdentityUnlinkerForMessageHandler(userReaderWriter),
 		service.WithPasswordHandlerForMessageHandler(userReaderWriter),
 		service.WithEventPublisherForMessageHandler(natsClient),
+	}
+
+	if replica != nil {
+		opts = append(opts,
+			service.WithUserMergeNotifierForMessageHandler(replica.applier),
+			service.WithUsernameResolverForMessageHandler(replica.applier),
+		)
 	}
 
 	// Only wire the alias manager for backends that meaningfully support
@@ -586,7 +634,16 @@ func QueueSubscriptions(ctx context.Context) error {
 		}
 	}
 
-	startProvisioningConsumer(ctx)
+	if replica != nil {
+		replica.startRelay(ctx)
+	}
+	// Against Authelia the replica is mirrored directly, so the Auth0 events
+	// stream has nothing to add to it.
+	var eventsReplica *userReplica
+	if len(replicaOpts) == 0 {
+		eventsReplica = replica
+	}
+	startEventsConsumer(ctx, eventsReplica)
 
 	slog.DebugContext(ctx, "NATS subscriptions started successfully")
 	return nil

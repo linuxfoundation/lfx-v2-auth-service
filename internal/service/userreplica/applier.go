@@ -1,0 +1,377 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+// Package userreplica keeps a Postgres copy of every Auth0 user and turns the
+// changes between stored and incoming records into identity events.
+//
+// Auth0 stays the source of truth. A change is applied and its identity events
+// are written to the outbox in one transaction, so an event is never published
+// for a change that was not stored, or lost for one that was.
+package userreplica
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres/sqlcgen"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
+	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
+)
+
+// TombstoneRetention is how long a deletion tombstone is kept. Auth0's log
+// retention is at most 30 days, so a late event cannot outlive its tombstone.
+const TombstoneRetention = 60 * 24 * time.Hour
+
+// Kind is the type of change an Auth0 event reports.
+type Kind string
+
+const (
+	// KindUpsert is a user.created or user.updated event, or a backfilled
+	// record.
+	KindUpsert Kind = "upsert"
+	// KindDelete is a user.deleted event.
+	KindDelete Kind = "delete"
+)
+
+// Change is one Auth0 change to apply.
+type Change struct {
+	Kind Kind
+	// Record is the Auth0 user record carried by the event.
+	Record json.RawMessage
+	// EventTime is the event's own time, used when the record carries no
+	// updated_at or deleted_at.
+	EventTime time.Time
+	// Silent suppresses the events for a user that has no row yet. The
+	// backfill sets it; stream events never do.
+	Silent bool
+}
+
+// DB runs queries and begins transactions; a pgxpool.Pool satisfies it.
+type DB interface {
+	sqlcgen.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// Applier applies Auth0 changes to the replica.
+type Applier struct {
+	db  DB
+	now func() time.Time
+	// anyBaseAccount treats every record with a username as a base account,
+	// for identity providers whose subjects do not carry the auth0| prefix.
+	anyBaseAccount bool
+}
+
+// ApplierOption configures an Applier.
+type ApplierOption func(*Applier)
+
+// WithAnyBaseAccount treats every record that has a username as a base
+// account. It is for local development against an identity provider other
+// than Auth0.
+func WithAnyBaseAccount() ApplierOption {
+	return func(a *Applier) { a.anyBaseAccount = true }
+}
+
+// NewApplier creates an Applier.
+func NewApplier(db DB, opts ...ApplierOption) *Applier {
+	a := &Applier{db: db, now: time.Now}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
+}
+
+// Apply applies one change and writes the resulting identity events to the
+// outbox. It is idempotent: a change already reflected in the stored row
+// produces no events.
+func (a *Applier) Apply(ctx context.Context, change Change) error {
+	incoming, err := parseSnapshot(change.Record)
+	if err != nil {
+		return errs.NewValidation("user record is not valid")
+	}
+	incoming.anyBase = a.anyBaseAccount
+	if incoming.Sub == "" {
+		return errs.NewValidation("user record carries no user_id")
+	}
+
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin replica transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := sqlcgen.New(tx)
+	if err := queries.LockUser(ctx, incoming.Sub); err != nil {
+		return fmt.Errorf("lock user: %w", err)
+	}
+
+	var applyErr error
+	switch change.Kind {
+	case KindUpsert:
+		applyErr = a.upsert(ctx, queries, change, incoming)
+	case KindDelete:
+		applyErr = a.delete(ctx, queries, change, incoming)
+	default:
+		return errs.NewValidation("unknown change kind")
+	}
+	if applyErr != nil {
+		return applyErr
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit replica transaction: %w", err)
+	}
+	return nil
+}
+
+func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change Change, incoming snapshot) error {
+	updatedAt := firstTime(incoming.UpdatedAt, change.EventTime, a.now())
+
+	stored, err := queries.GetUserForUpdate(ctx, incoming.Sub)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("read stored user: %w", err)
+	}
+
+	if found && stored.DeletedAt.Valid {
+		slog.DebugContext(ctx, "ignoring an event for a deleted user")
+		return nil
+	}
+	if found && updatedAt.Before(stored.UpdatedAt.Time) {
+		slog.DebugContext(ctx, "ignoring an event older than the stored user")
+		return nil
+	}
+
+	record, err := sanitize(change.Record)
+	if err != nil {
+		return errs.NewValidation("user record is not valid")
+	}
+
+	previous := snapshot{Profile: map[string]string{}}
+	if found {
+		if previous, err = parseSnapshot(stored.UserData); err != nil {
+			return fmt.Errorf("read stored user record: %w", err)
+		}
+		err = queries.UpdateUser(ctx, sqlcgen.UpdateUserParams{
+			Sub: incoming.Sub, UpdatedAt: timestamp(updatedAt), UserData: record,
+		})
+	} else {
+		err = queries.InsertUser(ctx, sqlcgen.InsertUserParams{
+			Sub: incoming.Sub, UpdatedAt: timestamp(updatedAt), UserData: record,
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("write user: %w", err)
+	}
+
+	if !found && change.Silent {
+		return nil
+	}
+	if incoming.missingLFID() {
+		slog.WarnContext(ctx, "a base account has no username, no identity events are published for it",
+			"user_id", redaction.Redact(incoming.Sub),
+		)
+		return nil
+	}
+	if !incoming.hasLFID() {
+		return nil
+	}
+	return a.enqueue(ctx, queries, incoming.Sub, incoming.Username, updatedAt, diff(previous, incoming))
+}
+
+func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change Change, incoming snapshot) error {
+	deletedAt := firstTime(incoming.DeletedAt, change.EventTime, a.now())
+
+	stored, err := queries.GetUserForUpdate(ctx, incoming.Sub)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err := queries.InsertTombstone(ctx, sqlcgen.InsertTombstoneParams{
+			Sub: incoming.Sub, UpdatedAt: timestamp(deletedAt),
+		}); err != nil {
+			return fmt.Errorf("write tombstone: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read stored user: %w", err)
+	}
+	if stored.DeletedAt.Valid {
+		return nil
+	}
+
+	previous, err := parseSnapshot(stored.UserData)
+	if err != nil {
+		return fmt.Errorf("read stored user record: %w", err)
+	}
+
+	var event *pendingEvent
+	var survivor snapshot
+	merged := stored.MergeInProgress && stored.MergedIntoSub.Valid
+	if previous.hasLFID() {
+		if merged {
+			survivor, err = a.survivor(ctx, queries, stored.MergedIntoSub.String)
+			if err != nil {
+				return err
+			}
+			if survivor.hasLFID() {
+				event = &pendingEvent{Name: eventUserMerged, Data: map[string]any{
+					"merged_user": map[string]any{"sub": previous.Sub, "username": previous.Username},
+				}}
+			} else {
+				slog.WarnContext(ctx, "the surviving user of a merge has no LFID, no identity event is published for the merge",
+					"user_id", redaction.Redact(stored.MergedIntoSub.String),
+				)
+			}
+		} else {
+			event = &pendingEvent{Name: eventUserDeleted}
+		}
+	}
+
+	if merged {
+		err = queries.TombstoneMergedUser(ctx, sqlcgen.TombstoneMergedUserParams{
+			Sub:            incoming.Sub,
+			DeletedAt:      timestamp(deletedAt),
+			MergedIntoSub:  stored.MergedIntoSub,
+			MergedUsername: pgtype.Text{String: previous.Username, Valid: previous.Username != ""},
+		})
+	} else {
+		err = queries.TombstoneUser(ctx, sqlcgen.TombstoneUserParams{
+			Sub: incoming.Sub, DeletedAt: timestamp(deletedAt),
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("write tombstone: %w", err)
+	}
+
+	if event == nil {
+		return nil
+	}
+	if merged {
+		return a.enqueue(ctx, queries, survivor.Sub, survivor.Username, deletedAt, []pendingEvent{*event})
+	}
+	return a.enqueue(ctx, queries, previous.Sub, previous.Username, deletedAt, []pendingEvent{*event})
+}
+
+// survivor reads the account a merge folded into. The event's envelope names
+// it, so a merge whose survivor is not in the replica yet is retried rather
+// than published without it. The row is locked so the merge event is queued
+// after any update to the survivor that is still committing.
+func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, sub string) (snapshot, error) {
+	row, err := queries.GetUserForUpdate(ctx, sub)
+	if err != nil {
+		return snapshot{}, fmt.Errorf("read the surviving user of a merge: %w", err)
+	}
+	if row.DeletedAt.Valid {
+		return snapshot{}, fmt.Errorf("the surviving user of a merge is deleted")
+	}
+	survivor, err := parseSnapshot(row.UserData)
+	if err != nil {
+		return snapshot{}, fmt.Errorf("read the surviving user record: %w", err)
+	}
+	survivor.Sub = row.Sub
+	survivor.anyBase = a.anyBaseAccount
+	return survivor, nil
+}
+
+func (a *Applier) enqueue(ctx context.Context, queries *sqlcgen.Queries, sub, username string, occurredAt time.Time, events []pendingEvent) error {
+	for _, event := range events {
+		payload, err := event.marshal(sub, username, occurredAt)
+		if err != nil {
+			return fmt.Errorf("encode identity event: %w", err)
+		}
+		if err := queries.InsertOutboxEvent(ctx, sqlcgen.InsertOutboxEventParams{
+			ID:      pgtype.UUID{Bytes: uuid.New(), Valid: true},
+			Subject: SubjectPrefix + event.Name,
+			Payload: payload,
+		}); err != nil {
+			return fmt.Errorf("write identity event: %w", err)
+		}
+	}
+	return nil
+}
+
+// MarkMerge records that the account is being merged into another, so the
+// user.deleted that follows is reported as user_merged. It does not change the
+// user in Auth0.
+func (a *Applier) MarkMerge(ctx context.Context, from, into string) error {
+	if from == "" || into == "" || from == into {
+		return errs.NewValidation("a merge needs two different user IDs")
+	}
+	queries := sqlcgen.New(a.db)
+	for _, sub := range []string{from, into} {
+		if err := a.requireLiveBaseAccount(ctx, queries, sub); err != nil {
+			return err
+		}
+	}
+	rows, err := queries.MarkMergeInProgress(ctx, sqlcgen.MarkMergeInProgressParams{
+		Sub: from, MergedIntoSub: pgtype.Text{String: into, Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("mark merge in progress: %w", err)
+	}
+	if rows == 0 {
+		return errs.NewNotFound("user to merge was not found")
+	}
+	return nil
+}
+
+// requireLiveBaseAccount fails unless the replica holds a live base account
+// with an LFID for the subject, which is what a merge event can name.
+func (a *Applier) requireLiveBaseAccount(ctx context.Context, queries *sqlcgen.Queries, sub string) error {
+	row, err := queries.GetUser(ctx, sub)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errs.NewNotFound("user to merge was not found")
+	}
+	if err != nil {
+		return fmt.Errorf("read user to merge: %w", err)
+	}
+	if row.DeletedAt.Valid || row.UserData == nil {
+		return errs.NewNotFound("user to merge was not found")
+	}
+	user, err := parseSnapshot(row.UserData)
+	if err != nil {
+		return fmt.Errorf("read user record to merge: %w", err)
+	}
+	user.anyBase = a.anyBaseAccount
+	if !user.hasLFID() {
+		return errs.NewValidation("user to merge is not an account with an LFID")
+	}
+	return nil
+}
+
+func timestamp(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: true}
+}
+
+func firstTime(times ...time.Time) time.Time {
+	for _, t := range times {
+		if !t.IsZero() {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+// SubByUsername returns the subject of the live account with the username. It
+// reports false when the replica holds none.
+func (a *Applier) SubByUsername(ctx context.Context, username string) (string, bool, error) {
+	params := sqlcgen.FindUserByUsernameParams{Username: username}
+	if !a.anyBaseAccount {
+		params.SubPrefix = authSubPrefix
+		params.Connection = constants.DatabaseConnection
+	}
+	row, err := sqlcgen.New(a.db).FindUserByUsername(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("find user by username: %w", err)
+	}
+	return row.Sub, true, nil
+}

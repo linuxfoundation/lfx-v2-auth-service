@@ -30,6 +30,12 @@ func (s *authService) Readyz(ctx context.Context) ([]byte, error) {
 		}
 	}
 
+	if activeReplica != nil {
+		if err := activeReplica.ready(ctx); err != nil {
+			return nil, fmt.Errorf("database not ready: %w", err)
+		}
+	}
+
 	return []byte("OK"), nil
 }
 
