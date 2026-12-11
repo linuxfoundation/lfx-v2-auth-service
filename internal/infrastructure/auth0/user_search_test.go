@@ -183,7 +183,7 @@ func TestRankUserSearchResults(t *testing.T) {
 		{Username: "john"},
 		{Username: "bbb", Email: "johnson@example.com"},
 	}
-	got := rankUserSearchResults(results, []string{"john"})
+	got := rankUserSearchResults(results, []string{"john"}, nil)
 
 	var order []string
 	for _, r := range got {
@@ -193,6 +193,31 @@ func TestRankUserSearchResults(t *testing.T) {
 	want := "john,johnny,aaa,bbb,zed"
 	if strings.Join(order, ",") != want {
 		t.Fatalf("order = %s, want %s", strings.Join(order, ","), want)
+	}
+}
+
+// An account found by the exact LFID that was typed must outrank prefix matches
+// even though its returned username is the root username, so a result limit of
+// one still keeps it.
+func TestRankUserSearchResults_ExactLFIDWithDifferentRootUsername(t *testing.T) {
+	users := []Auth0User{
+		{UserID: "auth0|prefix", Username: "johnny", Identities: []Auth0Identity{lfidIdentity("johnny")}},
+		{UserID: "auth0|exact", Username: "Jane Q Public", Name: "Jane Q Public", Identities: []Auth0Identity{lfidIdentity("john")}},
+		{UserID: "auth0|other", Username: "zed", Identities: []Auth0Identity{lfidIdentity("zed")}},
+	}
+
+	got := rankUserSearchResults(toImpersonationTargets(users), []string{"john"}, lfidsByUserID(users))
+	if len(got) == 0 || got[0].UserID != "auth0|exact" {
+		t.Fatalf("expected the exact LFID account first, got %+v", got)
+	}
+	if got[0].Username != "Jane Q Public" {
+		t.Errorf("username = %q, want the root username", got[0].Username)
+	}
+
+	// Without the LFIDs the exact account would rank below the prefix match.
+	without := rankUserSearchResults(toImpersonationTargets(users), []string{"john"}, nil)
+	if without[0].UserID != "auth0|prefix" {
+		t.Fatalf("control: expected the prefix match first without LFIDs, got %+v", without)
 	}
 }
 
