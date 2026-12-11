@@ -181,7 +181,7 @@ func (s *userSearch) SearchUsers(ctx context.Context, subjectToken, query string
 		}
 	}
 
-	results := rankUserSearchResults(toUserSearchResults(users), terms)
+	results := rankUserSearchResults(toImpersonationTargets(users), terms, lfidsByUserID(users))
 	if len(results) > limit {
 		results = results[:limit]
 	}
@@ -338,7 +338,7 @@ func (s *userAccountSearch) SearchAccounts(ctx context.Context, query string, li
 	for i := range results {
 		results[i].Email = ""
 	}
-	results = rankUserSearchResults(results, terms)
+	results = rankUserSearchResults(results, terms, nil)
 	if len(results) > limit {
 		results = results[:limit]
 	}
@@ -587,24 +587,67 @@ func buildExactUsernameQuery(term string) string {
 // that have an LFID: a Username-Password-Authentication identity, which is what
 // impersonation resolves.
 func toUserSearchResults(users []Auth0User) []model.UserSearchResult {
+	return mapUserSearchResults(users, lfidUsername)
+}
+
+// toImpersonationTargets maps Auth0 users to the people the impersonation
+// picker offers. Unlike toUserSearchResults, the username is the account's
+// root username, which is what the LFX access token carries as its username
+// claim and what the impersonation exchange matches first. The database
+// identity's user_id can differ from it, for example for a legacy username
+// that holds a space, so offering the user_id would name a different value
+// than the one the platform calls the username. An account with no root
+// username falls back to its LFID, and one with no LFID is left out.
+func toImpersonationTargets(users []Auth0User) []model.UserSearchResult {
+	return mapUserSearchResults(users, func(user *Auth0User) string {
+		lfid := lfidUsername(user)
+		if lfid == "" {
+			return ""
+		}
+		if root := strings.TrimSpace(user.Username); root != "" {
+			return root
+		}
+		return lfid
+	})
+}
+
+// lfidsByUserID maps each account's Auth0 user ID to its LFID, leaving out
+// accounts that have none.
+func lfidsByUserID(users []Auth0User) map[string]string {
+	lfids := make(map[string]string, len(users))
+	for i := range users {
+		if lfid := lfidUsername(&users[i]); lfid != "" {
+			lfids[users[i].UserID] = lfid
+		}
+	}
+	return lfids
+}
+
+// lfidUsername returns the LFID held in the user_id of the account's database
+// identity, or "" when it has none. The root username is not used: for a
+// linked account whose primary is another connection it can be that
+// connection's username, which does not identify the LFID account. A database
+// identity with no usable user_id yields "".
+func lfidUsername(user *Auth0User) string {
+	for _, identity := range user.Identities {
+		if identity.Connection != constants.Auth0UsernamePasswordConnection {
+			continue
+		}
+		if id := databaseIdentityUsername(identity.UserID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// mapUserSearchResults maps users to results using usernameOf for the username,
+// and leaves out an account for which it returns "".
+func mapUserSearchResults(users []Auth0User, usernameOf func(*Auth0User) string) []model.UserSearchResult {
 	results := make([]model.UserSearchResult, 0, len(users))
 	for i := range users {
 		user := &users[i]
 
-		// The LFID is the user_id of the database identity. The root username is
-		// never used: for a linked account whose primary is another connection it
-		// can be that connection's username, which does not identify the LFID
-		// account. A database identity with no usable user_id leaves the account out.
-		username := ""
-		for _, identity := range user.Identities {
-			if identity.Connection != constants.Auth0UsernamePasswordConnection {
-				continue
-			}
-			if id := databaseIdentityUsername(identity.UserID); id != "" {
-				username = id
-				break
-			}
-		}
+		username := usernameOf(user)
 		if username == "" {
 			continue
 		}
@@ -644,19 +687,26 @@ func displayName(user *Auth0User) string {
 // rankUserSearchResults orders results best match first, since Auth0 does not
 // rank: an exact username or email, then a username prefix, then an email
 // prefix, then everything else, with ties broken by username for stable output.
-func rankUserSearchResults(results []model.UserSearchResult, terms []string) []model.UserSearchResult {
+//
+// lfids maps a result's UserID to its LFID and may be nil. A result's username
+// can be its root username while the exact lookup found it by its LFID, so the
+// LFID is matched as a username too: otherwise an account found by exactly the
+// LFID that was typed would rank below mere prefix matches and could be cut off
+// by the result limit.
+func rankUserSearchResults(results []model.UserSearchResult, terms []string, lfids map[string]string) []model.UserSearchResult {
 	rank := func(r model.UserSearchResult) int {
 		best := 4
 		username := strings.ToLower(r.Username)
+		lfid := strings.ToLower(lfids[r.UserID])
 		email := strings.ToLower(r.Email)
 		for _, term := range terms {
 			var score int
 			switch {
-			case username == term:
+			case username == term || (lfid != "" && lfid == term):
 				score = 0
 			case email != "" && email == term:
 				score = 1
-			case strings.HasPrefix(username, term):
+			case strings.HasPrefix(username, term) || (lfid != "" && strings.HasPrefix(lfid, term)):
 				score = 2
 			case email != "" && strings.HasPrefix(email, term):
 				score = 3

@@ -44,6 +44,9 @@ type fakeAuth0 struct {
 	jwksStatus int
 	jwksCalls  int
 	forms      []url.Values
+	// tokenStatus and tokenBody, when set, replace the successful token endpoint reply.
+	tokenStatus int
+	tokenBody   string
 }
 
 func (fa *fakeAuth0) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -67,10 +70,14 @@ func (fa *fakeAuth0) RoundTrip(req *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(req.Body)
 	form, _ := url.ParseQuery(string(body))
 	fa.forms = append(fa.forms, form)
+	status, reply := http.StatusOK, `{"access_token":"minted-token","token_type":"Bearer","expires_in":300}`
+	if fa.tokenStatus != 0 {
+		status, reply = fa.tokenStatus, fa.tokenBody
+	}
 	return &http.Response{
-		StatusCode: http.StatusOK,
+		StatusCode: status,
 		Header:     http.Header{"Content-Type": {"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(`{"access_token":"minted-token","token_type":"Bearer","expires_in":300}`)),
+		Body:       io.NopCloser(strings.NewReader(reply)),
 		Request:    req,
 	}, nil
 }
@@ -610,6 +617,96 @@ func TestImpersonateUser_FailsClosedWithoutVerifier(t *testing.T) {
 			}
 			if fa.calls() != 0 {
 				t.Errorf("expected no token endpoint call, got %d", fa.calls())
+			}
+		})
+	}
+}
+
+func TestImpersonateUser_SurfacesDenialReason(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		body      string
+		wantError string
+	}{
+		{
+			name:      "target not found",
+			status:    http.StatusBadRequest,
+			body:      `{"error":"target_user_not_found","error_description":"Target user 'jane@example.com' not found (searched by email)"}`,
+			wantError: "target_user_not_found: token exchange denied",
+		},
+		{
+			name:      "lookup failure",
+			status:    http.StatusBadRequest,
+			body:      `{"error":"target_user_lookup_failed","error_description":"Failed to look up target user: Management API user search failed: 429"}`,
+			wantError: "target_user_lookup_failed: token exchange denied",
+		},
+		{
+			name:      "unauthorized requester",
+			status:    http.StatusForbidden,
+			body:      `{"error":"unauthorized_user","error_description":"User 'admin@example.com' is not authorized"}`,
+			wantError: "unauthorized_user: token exchange denied",
+		},
+		{
+			name:      "body without an error code keeps the status error",
+			status:    http.StatusBadRequest,
+			body:      `{"message":"bad request"}`,
+			wantError: "token exchange request failed: upstream returned status 400",
+		},
+		{
+			name:      "non json body keeps the status error",
+			status:    http.StatusBadRequest,
+			body:      `<html>bad gateway</html>`,
+			wantError: "token exchange request failed: upstream returned status 400",
+		},
+		{
+			name:      "error that is not a plain code is not passed on",
+			status:    http.StatusBadRequest,
+			body:      `{"error":"Target user 'jane@example.com' not found"}`,
+			wantError: "token exchange request failed: upstream returned status 400",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tenantKey := generateKey(t)
+			fa := &fakeAuth0{tokenStatus: tt.status, tokenBody: tt.body}
+			fa.publish(t, map[string]*rsa.PrivateKey{testTenantKID: tenantKey})
+			flow := newTestImpersonationFlow(t, fa, newTestClock())
+
+			subjectToken := signRS256(t, tenantKey, testTenantKID, subjectClaims(nil))
+			_, err := flow.ImpersonateUser(context.Background(), subjectToken, "jane@example.com")
+			if err == nil {
+				t.Fatal("expected an error, got none")
+			}
+			if err.Error() != tt.wantError {
+				t.Errorf("error = %q, want %q", err.Error(), tt.wantError)
+			}
+			if strings.Contains(err.Error(), "jane@example.com") {
+				t.Errorf("error echoes the target: %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestDenialCode(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"plain code", `{"error":"target_user_not_found"}`, "target_user_not_found"},
+		{"empty body", ``, ""},
+		{"missing error", `{"error_description":"x"}`, ""},
+		{"uppercase rejected", `{"error":"TARGET_USER"}`, ""},
+		{"spaces rejected", `{"error":"not found"}`, ""},
+		{"too long rejected", `{"error":"` + strings.Repeat("a", 65) + `"}`, ""},
+		{"non string error", `{"error":{"code":1}}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := denialCode(tt.body); got != tt.want {
+				t.Errorf("denialCode(%q) = %q, want %q", tt.body, got, tt.want)
 			}
 		})
 	}

@@ -183,7 +183,7 @@ func TestRankUserSearchResults(t *testing.T) {
 		{Username: "john"},
 		{Username: "bbb", Email: "johnson@example.com"},
 	}
-	got := rankUserSearchResults(results, []string{"john"})
+	got := rankUserSearchResults(results, []string{"john"}, nil)
 
 	var order []string
 	for _, r := range got {
@@ -193,6 +193,31 @@ func TestRankUserSearchResults(t *testing.T) {
 	want := "john,johnny,aaa,bbb,zed"
 	if strings.Join(order, ",") != want {
 		t.Fatalf("order = %s, want %s", strings.Join(order, ","), want)
+	}
+}
+
+// An account found by the exact LFID that was typed must outrank prefix matches
+// even though its returned username is the root username, so a result limit of
+// one still keeps it.
+func TestRankUserSearchResults_ExactLFIDWithDifferentRootUsername(t *testing.T) {
+	users := []Auth0User{
+		{UserID: "auth0|prefix", Username: "johnny", Identities: []Auth0Identity{lfidIdentity("johnny")}},
+		{UserID: "auth0|exact", Username: "Jane Q Public", Name: "Jane Q Public", Identities: []Auth0Identity{lfidIdentity("john")}},
+		{UserID: "auth0|other", Username: "zed", Identities: []Auth0Identity{lfidIdentity("zed")}},
+	}
+
+	got := rankUserSearchResults(toImpersonationTargets(users), []string{"john"}, lfidsByUserID(users))
+	if len(got) == 0 || got[0].UserID != "auth0|exact" {
+		t.Fatalf("expected the exact LFID account first, got %+v", got)
+	}
+	if got[0].Username != "Jane Q Public" {
+		t.Errorf("username = %q, want the root username", got[0].Username)
+	}
+
+	// Without the LFIDs the exact account would rank below the prefix match.
+	without := rankUserSearchResults(toImpersonationTargets(users), []string{"john"}, nil)
+	if without[0].UserID != "auth0|prefix" {
+		t.Fatalf("control: expected the prefix match first without LFIDs, got %+v", without)
 	}
 }
 
@@ -668,5 +693,40 @@ func TestSearchUsers_LogsUpstreamStatusWithoutQuery(t *testing.T) {
 	}
 	if strings.Contains(got, "jane.doe") || strings.Contains(got, "acme.test") {
 		t.Errorf("logs must not contain the searched text:\n%s", got)
+	}
+}
+
+// The impersonation picker offers the root username, which is what the token's
+// username claim carries, and only falls back to the LFID when there is none.
+func TestToImpersonationTargets(t *testing.T) {
+	users := []Auth0User{
+		// Legacy username with a space: the LFID is an unrelated generated id.
+		{UserID: "auth0|a", Username: "Jane Q Public", Name: "Jane Q Public", Email: "jane@example.com", EmailVerified: true, Identities: []Auth0Identity{lfidIdentity("Zx3kQ9mT7vLp2RwN8sYb")}},
+		// Ordinary account: root username and LFID agree.
+		{UserID: "auth0|b", Username: "bob", Name: "Bob B", Identities: []Auth0Identity{lfidIdentity("bob")}},
+		// Root username blank: falls back to the LFID.
+		{UserID: "auth0|c", Username: "   ", Name: "Carol C", Identities: []Auth0Identity{lfidIdentity("carol")}},
+		// Root username is trimmed.
+		{UserID: "auth0|d", Username: "  dave  ", Identities: []Auth0Identity{lfidIdentity("dave")}},
+		// No LFID (social only): dropped even though it has a root username.
+		{UserID: "github|e", Username: "erin", Identities: []Auth0Identity{{Connection: "github", UserID: "123"}}},
+		// Database identity without a usable user_id: dropped.
+		{UserID: "auth0|f", Username: "frank", Identities: []Auth0Identity{lfidIdentity("")}},
+	}
+
+	got := toImpersonationTargets(users)
+	want := []model.UserSearchResult{
+		{UserID: "auth0|a", Username: "Jane Q Public", Name: "Jane Q Public", Email: "jane@example.com"},
+		{UserID: "auth0|b", Username: "bob", Name: "Bob B"},
+		{UserID: "auth0|c", Username: "carol", Name: "Carol C"},
+		{UserID: "auth0|d", Username: "dave"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d results %+v, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("result %d = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }
