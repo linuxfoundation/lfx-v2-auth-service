@@ -60,6 +60,14 @@ func TestProvisioningAuth0ConfigNeedsATenant(t *testing.T) {
 	assert.NotContains(t, err.Error(), "CDP")
 }
 
+func TestOnlyTheAuth0RepositoryFeedsTheReplicaFromEvents(t *testing.T) {
+	replica := &userReplica{}
+	assert.Same(t, replica, eventsReplica(constants.UserRepositoryTypeAuth0, replica))
+	for _, repository := range []string{constants.UserRepositoryTypeAuthelia, constants.UserRepositoryTypeMock, ""} {
+		assert.Nil(t, eventsReplica(repository, replica), "repository %q", repository)
+	}
+}
+
 func TestEventsConsumerFailureNamesTheReplica(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()

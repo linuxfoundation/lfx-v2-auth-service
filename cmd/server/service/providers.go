@@ -656,11 +656,7 @@ func QueueSubscriptions(ctx context.Context) error {
 	if replica != nil {
 		replica.startRelay(ctx)
 	}
-	var eventsReplica *userReplica
-	if !mirrorAuthelia {
-		eventsReplica = replica
-	}
-	startEventsConsumer(ctx, eventsReplica)
+	startEventsConsumer(ctx, eventsReplica(userRepoType, replica))
 
 	slog.DebugContext(ctx, "NATS subscriptions started successfully")
 	return nil

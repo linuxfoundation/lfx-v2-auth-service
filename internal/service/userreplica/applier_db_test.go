@@ -254,6 +254,33 @@ func TestMergeSurvivor(t *testing.T) {
 	}
 }
 
+// A user can be deleted before the backfill has stored them.
+func TestDeleteBeforeBackfill(t *testing.T) {
+	a, db := testDB(t)
+	remove(t, a, "auth0|unnamed")
+	if got := outboxSubjects(t, db); len(got) != 0 {
+		t.Errorf("a deletion that names no LFID published %v", got)
+	}
+
+	deletion := Change{Kind: KindDelete, Record: json.RawMessage(account("auth0|early", "early"))}
+	for range 2 {
+		if err := a.Apply(context.Background(), deletion); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := outboxSubjects(t, db); len(got) != 1 {
+		t.Errorf("a replayed deletion must publish once, got %v", got)
+	}
+	if event, user := lastEvent(t, db); event != eventUserDeleted || user != "auth0|early" {
+		t.Errorf("got %s for %s", event, user)
+	}
+
+	upsert(t, a, account("auth0|early", "early"))
+	if got := outboxSubjects(t, db); len(got) != 1 {
+		t.Errorf("a late backfill of a deleted user published %v", got)
+	}
+}
+
 func TestMarkMergeRejectsDeletedSurvivor(t *testing.T) {
 	a, _ := testDB(t)
 	upsert(t, a, account("auth0|a", "a"))

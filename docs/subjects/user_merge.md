@@ -61,3 +61,6 @@ identity provider later reports that account's deletion, the service publishes
 If the surviving account has itself been merged away by then, the event names
 the account it was merged into. If no surviving account is left, because it was
 deleted first, the service publishes `user_deleted` for the merged-away account.
+
+If the surviving account has no LFID by then, the service publishes no event for
+the merge: neither `user_merged` nor `user_deleted`.

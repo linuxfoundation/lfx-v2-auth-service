@@ -37,6 +37,10 @@ func (r *fakeRepository) GetUser(context.Context, *model.User) (*model.User, err
 	return &read, nil
 }
 
+func (r *fakeRepository) SearchUser(ctx context.Context, user *model.User, _ string) (*model.User, error) {
+	return r.GetUser(ctx, user)
+}
+
 func (r *fakeRepository) UpdateUser(_ context.Context, user *model.User) (*model.User, error) {
 	if r.err != nil {
 		return nil, r.err
@@ -105,6 +109,22 @@ func TestMirrorReplicatesLinkAndUnlink(t *testing.T) {
 	require.Len(t, applier.applied, 2)
 	assert.Contains(t, applier.applied[0].verifiedEmails(), "alt@example.test")
 	assert.NotContains(t, applier.applied[1].verifiedEmails(), "alt@example.test")
+}
+
+func TestMirrorReplicatesASearch(t *testing.T) {
+	ctx := context.Background()
+	mirror, repository, applier := newTestMirror(t)
+
+	found, err := mirror.SearchUser(ctx, &model.User{PrimaryEmail: "old@example.test"}, "email")
+	require.NoError(t, err)
+	assert.Equal(t, "sub-1", found.Sub)
+	require.Len(t, applier.applied, 1)
+	assert.Equal(t, "sub-1", applier.applied[0].Sub)
+
+	repository.err = errors.New("not found")
+	_, err = mirror.SearchUser(ctx, &model.User{}, "email")
+	require.ErrorIs(t, err, repository.err)
+	assert.Len(t, applier.applied, 1)
 }
 
 func TestMirrorFailures(t *testing.T) {

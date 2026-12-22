@@ -32,11 +32,11 @@ a DATABASE_URL or PGHOST set in app.environment or app.extraEnv.
 {{- /*
 Renders "true" when the Auth0 events consumer runs: either CDP provisioning is
 enabled, or a database is configured for the user replica and the user
-repository is Auth0 (the replica mirrors Authelia directly instead). The
+repository is Auth0 (no other repository serves the users it reports). The
 consumer needs the cursor bucket, the ServiceAccount and the Lease RBAC.
 */ -}}
 {{- define "lfx-v2-auth-service.eventsConsumerEnabled" -}}
 {{- $database := include "lfx-v2-auth-service.databaseConfigured" . -}}
-{{- $auth0 := ne .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia" -}}
+{{- $auth0 := eq .Values.app.environment.USER_REPOSITORY_TYPE.value "auth0" -}}
 {{- if or .Values.provisioningConsumer.enabled (and $database $auth0) -}}true{{- end -}}
 {{- end -}}

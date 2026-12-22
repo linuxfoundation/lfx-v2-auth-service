@@ -49,6 +49,16 @@ func (m *Mirror) GetUser(ctx context.Context, user *model.User) (*model.User, er
 	return result, err
 }
 
+// SearchUser finds a user and replicates it.
+func (m *Mirror) SearchUser(ctx context.Context, user *model.User, criteria string) (*model.User, error) {
+	readAt := m.now()
+	result, err := m.UserReaderWriter.SearchUser(ctx, user, criteria)
+	if err == nil {
+		m.mirror(ctx, result, readAt)
+	}
+	return result, err
+}
+
 // UpdateUser updates a user and replicates it.
 func (m *Mirror) UpdateUser(ctx context.Context, user *model.User) (*model.User, error) {
 	result, err := m.UserReaderWriter.UpdateUser(ctx, user)

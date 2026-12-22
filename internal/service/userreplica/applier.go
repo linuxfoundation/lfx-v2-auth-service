@@ -233,7 +233,12 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 		}); err != nil {
 			return fmt.Errorf("write tombstone: %w", err)
 		}
-		return nil
+		// The tombstone keeps the backfill from ever storing this user, so the
+		// deletion is announced from the event's own record.
+		if !incoming.hasLFID() {
+			return nil
+		}
+		return a.enqueue(ctx, queries, incoming.Sub, incoming.Username, deletedAt, []pendingEvent{{Name: eventUserDeleted}})
 	}
 	if err != nil {
 		return fmt.Errorf("read stored user: %w", err)

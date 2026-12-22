@@ -56,8 +56,9 @@ service:
 # provisioningConsumer enables the CDP side effects of the Auth0 events
 # consumer: provisioning CDP members for newly verified users. Opt-in.
 #
-# The consumer itself runs whenever a database is configured, because it keeps
-# the user replica current, and with this flag it also provisions. It adds no
+# The consumer itself runs whenever a database is configured and
+# USER_REPOSITORY_TYPE is auth0, because it keeps the user replica current, and
+# with this flag it also provisions. It adds no
 # inbound surface: the service opens the connection to Auth0. The stream fans
 # out rather than load balancing, so only the replica holding the Lease reads
 # it. The others stand by, and the RBAC is what lets them compete for it. The

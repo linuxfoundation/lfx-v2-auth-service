@@ -15,6 +15,7 @@ import (
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 )
 
 // replicaReadyTimeout bounds the readiness ping of the database.
@@ -80,6 +81,17 @@ func (r *userReplica) ready(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, replicaReadyTimeout)
 	defer cancel()
 	return r.pool.Ping(ctx)
+}
+
+// eventsReplica returns the replica the Auth0 events consumer feeds, nil when it
+// feeds none. Only the Auth0 repository serves the users the stream reports: the
+// Authelia replica is mirrored directly, and a mock service must not record or
+// announce the users of a real tenant.
+func eventsReplica(userRepoType string, replica *userReplica) *userReplica {
+	if userRepoType != constants.UserRepositoryTypeAuth0 {
+		return nil
+	}
+	return replica
 }
 
 // startRelay publishes the outbox to the identity_events stream until ctx ends,
