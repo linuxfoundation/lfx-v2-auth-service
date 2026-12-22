@@ -105,7 +105,7 @@ sequenceDiagram
     participant R as Outbox relay
     participant JS as JetStream identity_events
 
-    A0->>C: user.updated (full user snapshot)
+    A0->>C: user.updated (user snapshot)
     C->>DB: BEGIN
     C->>DB: Read stored row, skip if the event is older
     C->>DB: Upsert user row
@@ -126,6 +126,11 @@ sequenceDiagram
   `email_added`. Only the backfill's first insert of a user is silent.
 - **Ordering.** Auth0 does not guarantee event order. Events older than the
   stored row are ignored.
+- **Partial events.** Auth0 does not put every field on every event, and does
+  not say how a cleared field looks. When an event omits a field that identity
+  events are derived from and the stored row holds, the consumer reads the full
+  user from the Management API and compares that instead, so a field that was
+  only left out is not reported as removed.
 - **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
   deletion time are kept, all personal data is cleared, later events for that
   `sub` are ignored, and the tombstone is purged after 60 days. Auth0 does not

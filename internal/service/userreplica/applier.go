@@ -90,7 +90,17 @@ type Change struct {
 	// Silent suppresses the events for a user that has no row yet. The
 	// backfill sets it; stream events never do.
 	Silent bool
+	// MayOmitFields marks a record that can lack fields the user still has.
+	// Auth0 does not put every field on every event. In a record read from the
+	// identity provider, a missing field is one the user does not have.
+	MayOmitFields bool
 }
+
+// ErrPartialRecord reports that a change marked MayOmitFields lacks a field the
+// stored user has. Nothing was applied: whether the field was cleared or only
+// left out cannot be told from the record, so the caller applies the user's
+// full record instead.
+var ErrPartialRecord = errors.New("user record omits fields the stored user has")
 
 // DB runs queries and begins transactions; a pgxpool.Pool satisfies it.
 type DB interface {
@@ -204,6 +214,15 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 		known, parseErr := a.parseStored(stored.UserData)
 		if parseErr != nil {
 			return fmt.Errorf("read stored user record: %w", parseErr)
+		}
+		if change.MayOmitFields {
+			partial, omitErr := omitsStored(stored.UserData, change.Record)
+			if omitErr != nil {
+				return omitErr
+			}
+			if partial {
+				return ErrPartialRecord
+			}
 		}
 		// Nothing was announced for a user stored without an LFID, so all of
 		// its state is new to consumers.

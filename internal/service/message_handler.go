@@ -61,6 +61,9 @@ type messageHandlerOrchestrator struct {
 	// usernameResolver, when set, answers username lookups from the user
 	// replica before the derived mapping is used.
 	usernameResolver port.UsernameResolver
+	// usernameLookupTimeout bounds the replica lookup of a username. It is a
+	// field rather than the constant so tests need not wait for it.
+	usernameLookupTimeout time.Duration
 	// userAccountReader, when set, serves the account read in place of
 	// userReader: a backend can bound that subject's calls on its own.
 	userAccountReader port.UserAccountReader
@@ -274,9 +277,14 @@ func (m *messageHandlerOrchestrator) EmailToSub(ctx context.Context, msg port.Tr
 	return []byte(user.UserID), nil
 }
 
+// usernameLookupTimeout bounds the replica lookup in UsernameToSub. Lookups on
+// a pod are answered one at a time, so while the database is unreachable each
+// one also delays those queued behind it.
+const usernameLookupTimeout = time.Second
+
 // UsernameToSub converts a username to a sub. The user replica is read first;
-// a username it does not hold, or a replica that cannot be read, falls through
-// to the derived mapping. No call is made to Auth0.
+// a username it does not hold, or a replica that cannot be read in time, falls
+// through to the derived mapping. No call is made to Auth0.
 func (m *messageHandlerOrchestrator) UsernameToSub(ctx context.Context, msg port.TransportMessenger) ([]byte, error) {
 	username := strings.TrimSpace(string(msg.Data()))
 	if username == "" {
@@ -284,7 +292,9 @@ func (m *messageHandlerOrchestrator) UsernameToSub(ctx context.Context, msg port
 	}
 
 	if m.usernameResolver != nil {
-		sub, found, err := m.usernameResolver.SubByUsername(ctx, username)
+		lookupCtx, cancel := context.WithTimeout(ctx, m.usernameLookupTimeout)
+		defer cancel()
+		sub, found, err := m.usernameResolver.SubByUsername(lookupCtx, username)
 		switch {
 		case err != nil:
 			slog.WarnContext(ctx, "username lookup in the user replica failed, using the derived mapping", "error", err)
@@ -1485,8 +1495,9 @@ func (m *messageHandlerOrchestrator) AddAlias(ctx context.Context, msg port.Tran
 // NewMessageHandlerOrchestrator creates a new message handler orchestrator using the option pattern
 func NewMessageHandlerOrchestrator(opts ...MessageHandlerOrchestratorOption) port.MessageHandler {
 	m := &messageHandlerOrchestrator{
-		userAccountLimiter: newUserAccountLimiter(),
-		userAccountTimeout: userAccountTimeout,
+		usernameLookupTimeout: usernameLookupTimeout,
+		userAccountLimiter:    newUserAccountLimiter(),
+		userAccountTimeout:    userAccountTimeout,
 	}
 	for _, opt := range opts {
 		opt(m)

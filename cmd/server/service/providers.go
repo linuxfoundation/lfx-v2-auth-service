@@ -351,10 +351,10 @@ func startEventsConsumer(ctx context.Context, replica *userReplica) {
 		logEventsConsumerFailure(ctx, replica != nil, "failed to configure Auth0 for the events consumer", err)
 		return
 	}
-	// The announcer keeps the tenant domain: the events override below applies
-	// only to the events client, since the stream host may not serve the
-	// Management API.
-	announcerConfig := auth0Config
+	// The announcer and the user record reader keep the tenant domain: the
+	// events override below applies only to the events client, since the stream
+	// host may not serve the Management API.
+	managementConfig := auth0Config
 	// Production reaches Auth0 through a custom domain. The override exists
 	// because it is unconfirmed whether every custom domain serves
 	// /api/v2/events.
@@ -380,7 +380,22 @@ func startEventsConsumer(ctx context.Context, replica *userReplica) {
 	// to the CDP flow, so a replica-only consumer has none.
 	var announcer provisioning.Announcer
 	if orchestrator != nil {
-		announcer = newEmailVerifiedAnnouncer(ctx, announcerConfig)
+		announcer = newEmailVerifiedAnnouncer(ctx, managementConfig)
+	}
+
+	// The replica reads the full user when an event omits fields it holds.
+	// Retries stay off and the call is bounded for the same reason as
+	// provisioning's: one event is handled at a time while holding the lease.
+	var users *auth0.UserRecordReader
+	if replica != nil {
+		users, err = auth0.NewUserRecordReader(httpclient.Config{
+			Timeout:    provisioningAuth0Timeout,
+			MaxRetries: 0,
+		}, managementConfig)
+		if err != nil {
+			logEventsConsumerFailure(ctx, true, "failed to create the Auth0 user record reader", err)
+			return
+		}
 	}
 
 	lease := k8s.LeaseConfig{
@@ -412,7 +427,10 @@ func startEventsConsumer(ctx context.Context, replica *userReplica) {
 			)
 		}
 		if replica != nil {
-			consumerOptions = append(consumerOptions, provisioning.WithReplica(replica.applier))
+			consumerOptions = append(consumerOptions,
+				provisioning.WithReplica(replica.applier),
+				provisioning.WithUserRecordReader(users),
+			)
 		}
 
 		consumer, err := provisioning.NewConsumer(consumerOptions...)

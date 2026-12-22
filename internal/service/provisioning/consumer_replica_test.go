@@ -30,6 +30,44 @@ func (m *mockReplica) Apply(_ context.Context, change userreplica.Change) error 
 	return m.err
 }
 
+// partialReplica rejects a record that may omit fields, as the applier does when
+// the stored user has more.
+type partialReplica struct {
+	mockReplica
+	deadlines int
+}
+
+func (p *partialReplica) Apply(ctx context.Context, change userreplica.Change) error {
+	if _, ok := ctx.Deadline(); ok {
+		p.deadlines++
+	}
+	_ = p.mockReplica.Apply(ctx, change)
+	if change.MayOmitFields {
+		return userreplica.ErrPartialRecord
+	}
+	return p.err
+}
+
+// mockUserRecords returns a scripted full record or error.
+type mockUserRecords struct {
+	record string
+	err    error
+	read   []string
+}
+
+func (m *mockUserRecords) ReadUserRecord(_ context.Context, userID string) (json.RawMessage, error) {
+	m.read = append(m.read, userID)
+	return json.RawMessage(m.record), m.err
+}
+
+// blockedReplica answers no write before its context ends.
+type blockedReplica struct{}
+
+func (blockedReplica) Apply(ctx context.Context, _ userreplica.Change) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // replicaEvent builds a stream message of the given type around a user record.
 func replicaEvent(eventType, record string) auth0.EventMessage {
 	return auth0.EventMessage{
@@ -134,6 +172,96 @@ func TestConsumerReplica(t *testing.T) {
 		require.NoError(t, consumer.handle(ctx, event))
 		assert.Equal(t, maxEventAttempts, provisioner.calls)
 		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
+	const full = `{"user_id":"auth0|1","username":"psmith","email":"p@example.com"}`
+
+	t.Run("a partial event is replaced by the full user", func(t *testing.T) {
+		replica, offsets, users := &partialReplica{}, &mockOffsetStore{}, &mockUserRecords{record: full}
+		consumer := newReplicaConsumer(t, replica, offsets, WithUserRecordReader(users))
+
+		require.NoError(t, consumer.handle(ctx, replicaEvent(EventTypeUserUpdated, record)))
+
+		at := time.Date(2026, 8, 26, 0, 0, 0, 0, time.UTC)
+		assert.Equal(t, []userreplica.Change{
+			{Kind: userreplica.KindUpsert, Record: json.RawMessage(record), EventTime: at, MayOmitFields: true},
+			{Kind: userreplica.KindUpsert, Record: json.RawMessage(full), EventTime: at},
+		}, replica.changes)
+		assert.Equal(t, []string{"auth0|1"}, users.read)
+		assert.Equal(t, 2, replica.deadlines, "both writes must be bounded")
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
+	t.Run("a complete event reads nothing from Auth0", func(t *testing.T) {
+		users := &mockUserRecords{record: full}
+		consumer := newReplicaConsumer(t, &mockReplica{}, &mockOffsetStore{}, WithUserRecordReader(users))
+
+		require.NoError(t, consumer.handle(ctx, replicaEvent(EventTypeUserUpdated, record)))
+		assert.Empty(t, users.read)
+	})
+
+	t.Run("a deletion is never completed from Auth0", func(t *testing.T) {
+		replica, users := &partialReplica{}, &mockUserRecords{record: full}
+		consumer := newReplicaConsumer(t, replica, &mockOffsetStore{}, WithUserRecordReader(users))
+
+		require.NoError(t, consumer.handle(ctx, replicaEvent(EventTypeUserDeleted, record)))
+		assert.Empty(t, users.read)
+		assert.Len(t, replica.changes, 1)
+	})
+
+	t.Run("a partial event for a user Auth0 no longer has is skipped", func(t *testing.T) {
+		replica, offsets := &partialReplica{}, &mockOffsetStore{}
+		consumer := newReplicaConsumer(t, replica, offsets, WithUserRecordReader(&mockUserRecords{err: errs.NewNotFound("user not found")}))
+
+		require.NoError(t, consumer.handle(ctx, replicaEvent(EventTypeUserUpdated, record)))
+		assert.Len(t, replica.changes, 1)
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
+	t.Run("a rate limit while reading the full user uses up no attempt", func(t *testing.T) {
+		offsets := &mockOffsetStore{}
+		users := &mockUserRecords{record: full, err: errs.NewRateLimited("limited", time.Second)}
+		consumer := newReplicaConsumer(t, &partialReplica{}, offsets, WithUserRecordReader(users))
+		event := replicaEvent(EventTypeUserUpdated, record)
+
+		for range maxEventAttempts * 3 {
+			_, limited := rateLimit(consumer.handle(ctx, event))
+			require.True(t, limited, "Run must see the rate limit to honour its wait")
+		}
+		assert.Empty(t, offsets.saves)
+
+		users.err = nil
+		require.NoError(t, consumer.handle(ctx, event))
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
+	t.Run("an event whose full user cannot be read is dropped after the ceiling", func(t *testing.T) {
+		replica, offsets := &partialReplica{}, &mockOffsetStore{}
+		users := &mockUserRecords{err: errs.NewUnexpected("failed to read user", io.ErrUnexpectedEOF)}
+		consumer := newReplicaConsumer(t, replica, offsets, WithUserRecordReader(users))
+		event := replicaEvent(EventTypeUserUpdated, record)
+
+		for range maxEventAttempts - 1 {
+			require.Error(t, consumer.handle(ctx, event))
+		}
+		assert.Empty(t, offsets.saves)
+		require.NoError(t, consumer.handle(ctx, event))
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+		for _, change := range replica.changes {
+			assert.True(t, change.MayOmitFields, "the partial record must never be applied as complete")
+		}
+	})
+
+	t.Run("a write that does not finish is ended and retried", func(t *testing.T) {
+		offsets := &mockOffsetStore{}
+		consumer := newReplicaConsumer(t, blockedReplica{}, offsets)
+		assert.Equal(t, replicaApplyTimeout, consumer.applyTimeout)
+		consumer.applyTimeout = time.Millisecond
+
+		for range maxEventAttempts + 1 {
+			require.ErrorIs(t, consumer.handle(ctx, replicaEvent(EventTypeUserUpdated, record)), context.DeadlineExceeded)
+		}
+		assert.Empty(t, offsets.saves, "a slow database must not cost the event an attempt")
 	})
 
 	// Delivery is at-least-once, so a reconnect can replay the event that was

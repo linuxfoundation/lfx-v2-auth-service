@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/api"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
@@ -67,6 +68,37 @@ func TestNotifyUserMerge(t *testing.T) {
 	_ = json.Unmarshal(out, &got)
 	if got.Error != api.ErrMergeUnavailable {
 		t.Errorf("no replica: got %+v", got)
+	}
+}
+
+// blockedReplica answers no lookup before its context ends, like a database
+// that cannot be reached.
+type blockedReplica struct{}
+
+func (blockedReplica) SubByUsername(ctx context.Context, _ string) (string, bool, error) {
+	<-ctx.Done()
+	return "", false, ctx.Err()
+}
+
+func TestUsernameToSubReplicaTimeout(t *testing.T) {
+	m := NewMessageHandlerOrchestrator(WithUsernameResolverForMessageHandler(blockedReplica{})).(*messageHandlerOrchestrator)
+	if m.usernameLookupTimeout != usernameLookupTimeout {
+		t.Fatalf("lookup timeout = %v, want %v", m.usernameLookupTimeout, usernameLookupTimeout)
+	}
+	m.usernameLookupTimeout = 10 * time.Millisecond
+
+	// The deadline only keeps a regression from hanging the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := m.UsernameToSub(ctx, &mockTransportMessenger{data: []byte("jdoe")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(out); got != mapUsernameToSub("jdoe") {
+		t.Errorf("blocked replica = %q", got)
+	}
+	if ctx.Err() != nil {
+		t.Error("the lookup was not bounded by its own timeout")
 	}
 }
 

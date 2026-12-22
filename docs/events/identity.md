@@ -87,6 +87,9 @@ Every event has the same envelope. Event-specific fields are in `data`.
   - Email events are published only for verified addresses. An address is
     announced with `email_added` when it is verified, and an unverified
     address never appears in any event.
+  - In `primary_email_changed`, `old_email` is an empty string when the
+    account had no verified primary address before, such as a new account.
+    `new_email` is never empty.
   - In `meeting_email_changed`, `old_email` is an empty string when no
     meeting-invitation address was set, and `new_email` is an empty string
     when it is reset to the default. Empty values are not addresses.
@@ -129,7 +132,14 @@ Every event has the same envelope. Event-specific fields are in `data`.
    address cannot be removed. Removing one of them first moves the role away
    from it (for the meeting-invitation address, possibly a reset to the
    default), so `primary_email_changed` or `meeting_email_changed` comes
-   before the address's `email_removed`.
+   before the address's `email_removed`. There is one exception, which only a
+   change made directly in the identity provider can cause: when the primary
+   address becomes unverified, or is replaced by an unverified one, no verified
+   primary is left to announce. `email_removed` is then published for the old
+   primary without a `primary_email_changed` before it, unless a linked email
+   identity still verifies that address. A consumer keeps its current primary
+   until a `primary_email_changed`, with an empty `old_email`, names the next
+   verified one.
 
 ## Replaced subjects
 

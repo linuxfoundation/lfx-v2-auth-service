@@ -98,11 +98,7 @@ func sanitize(record json.RawMessage) (json.RawMessage, error) {
 					delete(entry, key)
 				}
 				if id, ok := entry["user_id"]; ok {
-					if id == nil {
-						entry["user_id"] = ""
-					} else {
-						entry["user_id"] = fmt.Sprint(id)
-					}
+					entry["user_id"] = identityID(id)
 				}
 			}
 		}
@@ -112,6 +108,89 @@ func sanitize(record json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("encode user record: %w", err)
 	}
 	return out, nil
+}
+
+// identityID returns an identity's user_id in its string form, empty when the
+// provider gave none.
+func identityID(id any) string {
+	if id == nil {
+		return ""
+	}
+	return fmt.Sprint(id)
+}
+
+// eventFields are the root fields of a user record that identity events are
+// derived from.
+var eventFields = []string{"username", "email", "email_verified", "user_metadata", "identities"}
+
+// omitsStored reports whether the incoming record lacks a field that identity
+// events are derived from and that the stored record holds a value for. A field
+// that is present but empty was cleared, and is not omitted.
+func omitsStored(stored, incoming json.RawMessage) (bool, error) {
+	var old, updated map[string]any
+	if err := decodeNumbers(stored, &old); err != nil {
+		return false, fmt.Errorf("decode stored user record: %w", err)
+	}
+	if err := decodeNumbers(incoming, &updated); err != nil {
+		return false, fmt.Errorf("decode user record: %w", err)
+	}
+	if omits(old, updated, eventFields...) {
+		return true, nil
+	}
+
+	// Only email identities have a profile that events are derived from. One
+	// that is missing from the incoming list was unlinked.
+	profiles := emailProfiles(old)
+	for id, profile := range emailProfiles(updated) {
+		if omits(profiles[id], profile, "email", "email_verified") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// omits reports whether updated lacks one of the keys that old holds a value for.
+func omits(old, updated map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := updated[key]; !ok && holdsValue(old[key]) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsValue reports whether a decoded JSON value is anything but empty.
+func holdsValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		return v != ""
+	case map[string]any:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+// emailProfiles returns the profileData of a record's email identities, keyed
+// by identity ID. An identity without one has a nil profile.
+func emailProfiles(user map[string]any) map[string]map[string]any {
+	profiles := map[string]map[string]any{}
+	identities, _ := user["identities"].([]any)
+	for _, item := range identities {
+		entry, _ := item.(map[string]any)
+		if entry["connection"] != constants.EmailConnection {
+			continue
+		}
+		profile, _ := entry["profileData"].(map[string]any)
+		profiles[identityID(entry["user_id"])] = profile
+	}
+	return profiles
 }
 
 // parseSnapshot reads a stored or incoming user record. A nil record yields
@@ -138,7 +217,7 @@ func parseSnapshot(record json.RawMessage) (snapshot, error) {
 		item := identity{
 			Provider:   raw.Provider,
 			Connection: raw.Connection,
-			ID:         fmt.Sprint(raw.UserID),
+			ID:         identityID(raw.UserID),
 		}
 		if raw.ProfileData != nil {
 			item.Email = strings.TrimSpace(raw.ProfileData.Email)

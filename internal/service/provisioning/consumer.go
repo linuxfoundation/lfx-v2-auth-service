@@ -101,6 +101,12 @@ const forbiddenRetryInterval = 5 * time.Minute
 // park provisioning for longer than this.
 const maxRateLimitWait = 5 * time.Minute
 
+// replicaApplyTimeout bounds one write to the user replica. This goroutine is
+// the only stream reader and keeps the leader Lease while it waits, so a
+// database that stops answering must not hold it. An expired write counts as
+// the database being unavailable, and the event is retried.
+const replicaApplyTimeout = 30 * time.Second
+
 // Consumer reads the Auth0 events stream, applies the users it names to the
 // user replica, and, when a provisioner is set, provisions them in CDP.
 //
@@ -112,6 +118,7 @@ type Consumer struct {
 	provisioner  Orchestrator
 	announcer    Announcer
 	replica      Replica
+	users        UserRecordReader
 	offsets      OffsetStore
 	eventTypes   []string
 	replayWindow time.Duration
@@ -124,6 +131,9 @@ type Consumer struct {
 	refusalBackoff   time.Duration
 	stuckBackoff     time.Duration
 	maxRateLimitWait time.Duration
+
+	// applyTimeout is a field for the same reason.
+	applyTimeout time.Duration
 
 	// Failure bookkeeping for the message currently being retried. The replica
 	// and provisioning count separately: with a shared count, the replica
@@ -190,6 +200,17 @@ func WithReplica(replica Replica) ConsumerOption {
 	}
 }
 
+// UserRecordReader reads a user's full record from the Auth0 Management API.
+type UserRecordReader interface {
+	ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error)
+}
+
+// WithUserRecordReader sets where the full record is read when an event omits
+// fields the replica holds. Without one, an omitted field is taken as cleared.
+func WithUserRecordReader(reader UserRecordReader) ConsumerOption {
+	return func(c *Consumer) { c.users = reader }
+}
+
 // WithOffsetStore sets where the stream position is persisted.
 func WithOffsetStore(store OffsetStore) ConsumerOption {
 	return func(c *Consumer) { c.offsets = store }
@@ -211,6 +232,7 @@ func NewConsumer(options ...ConsumerOption) (*Consumer, error) {
 		refusalBackoff:   forbiddenRetryInterval,
 		stuckBackoff:     stuckOffsetRetryInterval,
 		maxRateLimitWait: maxRateLimitWait,
+		applyTimeout:     replicaApplyTimeout,
 	}
 	for _, option := range options {
 		option(consumer)
@@ -613,8 +635,9 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 // data in the replica for good, since a deleted user has no next event. Any
 // other failure is retried up to the same ceiling as provisioning, past which
 // the event is dropped, because a poisoned event must not wedge the stream for
-// everyone behind it. It returns nil when the event is dropped or applied, and
-// the error when the connection should end.
+// everyone behind it. A rate limit while reading the user's full record is not
+// the event's fault and is not counted either. It returns nil when the event is
+// dropped or applied, and the error when the connection should end.
 func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
 	kind := userreplica.KindUpsert
 	if event.Type == EventTypeUserDeleted {
@@ -622,9 +645,20 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 	}
 	eventTime, _ := time.Parse(time.RFC3339Nano, event.Time)
 
-	err := c.replica.Apply(ctx, userreplica.Change{Kind: kind, Record: record, EventTime: eventTime})
+	err := c.applyChange(ctx, event, userreplica.Change{
+		Kind: kind, Record: record, EventTime: eventTime,
+		MayOmitFields: c.users != nil && kind == userreplica.KindUpsert,
+	})
 	if err == nil {
 		return nil
+	}
+
+	if limited, ok := rateLimit(err); ok {
+		slog.WarnContext(ctx, "reading the full user for the replica is rate limited, this event will be retried after the wait",
+			"event_id", event.ID,
+			"retry_after", limited.RetryAfter,
+		)
+		return err
 	}
 
 	var validation errs.Validation
@@ -662,6 +696,49 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 		"attempt", c.replicaAttempts.count,
 	)
 	return err
+}
+
+// applyChange applies one change to the replica. When the event's record omits
+// fields the stored user has, the user's full record is read from Auth0 and
+// applied in its place. A user Auth0 no longer has is left as stored, because
+// the deletion is reported by its own event.
+func (c *Consumer) applyChange(ctx context.Context, event Event, change userreplica.Change) error {
+	err := c.applyWithTimeout(ctx, change)
+	if !errors.Is(err, userreplica.ErrPartialRecord) {
+		return err
+	}
+
+	var user struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal(change.Record, &user); err != nil {
+		return errs.NewValidation("user record is not valid")
+	}
+	full, err := c.users.ReadUserRecord(ctx, user.UserID)
+	var notFound errs.NotFound
+	if errors.As(err, &notFound) {
+		slog.InfoContext(ctx, "skipping a partial Auth0 event for a user that no longer exists",
+			"event_id", event.ID,
+			"user_id", redaction.Redact(user.UserID),
+		)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	slog.DebugContext(ctx, "applying the full user in place of a partial Auth0 event",
+		"event_id", event.ID,
+		"user_id", redaction.Redact(user.UserID),
+	)
+	change.Record, change.MayOmitFields = full, false
+	return c.applyWithTimeout(ctx, change)
+}
+
+func (c *Consumer) applyWithTimeout(ctx context.Context, change userreplica.Change) error {
+	ctx, cancel := context.WithTimeout(ctx, c.applyTimeout)
+	defer cancel()
+	return c.replica.Apply(ctx, change)
 }
 
 // restartFromReplayWindow drops the stored offset so the next connection falls

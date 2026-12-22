@@ -135,3 +135,56 @@ func TestPrimaryEmailVerifiedByIdentity(t *testing.T) {
 		t.Errorf("primary = %q", snap.primaryEmail())
 	}
 }
+
+func TestOmitsStored(t *testing.T) {
+	alt := func(profile string) string {
+		return `"identities":[{"connection":"email","provider":"email","user_id":"e1"` + profile + `}]`
+	}
+	verified := `,"profileData":{"email":"b@x.com","email_verified":true}`
+	stored := `{"user_id":"auth0|1","username":"jdoe","email":"a@x.com","email_verified":true,
+		"user_metadata":{"job_title":"a"},"logins_count":4,` + alt(verified) + `}`
+	const root = `"user_id":"auth0|1","username":"jdoe","email":"a@x.com","email_verified":true`
+	const metadata = `,"user_metadata":{"job_title":"a"},`
+
+	tests := []struct {
+		name             string
+		stored, incoming string
+		want             bool
+	}{
+		{"complete", stored, `{` + root + metadata + alt(verified) + `}`, false},
+		{"no username", stored, `{"user_id":"auth0|1","email":"a@x.com","email_verified":true` + metadata + alt(verified) + `}`, true},
+		{"no email", stored, `{"user_id":"auth0|1","username":"jdoe","email_verified":true` + metadata + alt(verified) + `}`, true},
+		{"no email_verified", stored, `{"user_id":"auth0|1","username":"jdoe","email":"a@x.com"` + metadata + alt(verified) + `}`, true},
+		{"no user_metadata", stored, `{` + root + `,` + alt(verified) + `}`, true},
+		{"no identities", stored, `{` + root + `,"user_metadata":{"job_title":"a"}}`, true},
+		{"no profileData", stored, `{` + root + metadata + alt("") + `}`, true},
+		{"profileData without email_verified", stored, `{` + root + metadata + alt(`,"profileData":{"email":"b@x.com"}`) + `}`, true},
+		{"cleared fields", stored, `{"user_id":"auth0|1","username":"","email":null,"email_verified":false,"user_metadata":{},"identities":[]}`, false},
+		{"metadata key removed", stored, `{` + root + `,"user_metadata":{},` + alt(verified) + `}`, false},
+		{"unlinked email identity", stored, `{` + root + `,"user_metadata":{"job_title":"a"},"identities":[]}`, false},
+		{"new email identity without profileData", `{` + root + `}`, `{` + root + `,` + alt("") + `}`, false},
+		{"nothing stored to omit", `{"user_id":"auth0|1","user_metadata":{},"email_verified":false}`, `{"user_id":"auth0|1"}`, false},
+	}
+	for _, tt := range tests {
+		got, err := omitsStored(json.RawMessage(tt.stored), json.RawMessage(tt.incoming))
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// A null identity ID is stored as an empty string, so the stored record and a
+// replay of the incoming one must name the same identity.
+func TestNullIdentityIDIsStable(t *testing.T) {
+	const record = `{"user_id":"auth0|1","username":"jdoe","identities":[{"connection":"github","provider":"github","user_id":null}]}`
+	stored, err := sanitize(json.RawMessage(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eventNames(diff(mustSnapshot(t, string(stored)), mustSnapshot(t, record))); len(got) != 0 {
+		t.Errorf("a replayed record published %v", got)
+	}
+}

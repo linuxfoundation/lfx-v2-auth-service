@@ -368,6 +368,41 @@ func TestUsernameAddedLater(t *testing.T) {
 	}
 }
 
+// A stream record that omits a field the stored user has is rejected without a
+// trace, and the user's full record then applies the real change.
+func TestPartialRecord(t *testing.T) {
+	a, db := testDB(t)
+	ctx := context.Background()
+	record := func(updated, extra string) json.RawMessage {
+		return json.RawMessage(`{"user_id":"auth0|p","username":"p","email":"p@x.com","email_verified":true,
+			"updated_at":"` + updated + `","identities":[{"connection":"github","provider":"github","user_id":7}]` + extra + `}`)
+	}
+	const metadata = `,"user_metadata":{"job_title":"a","meeting_email":"p@x.com"}`
+	upsert(t, a, string(record("2026-01-01T00:00:00Z", metadata)))
+	before := outboxSubjects(t, db)
+
+	partial := Change{Kind: KindUpsert, Record: record("2026-01-02T00:00:00Z", ""), MayOmitFields: true}
+	if err := a.Apply(ctx, partial); !errors.Is(err, ErrPartialRecord) {
+		t.Fatalf("partial record: got %v, want ErrPartialRecord", err)
+	}
+	if got := outboxSubjects(t, db); !slices.Equal(got, before) {
+		t.Fatalf("a rejected record published %v", got[len(before):])
+	}
+
+	// An event older than the stored user is ignored, partial or not.
+	stale := Change{Kind: KindUpsert, Record: record("2025-01-01T00:00:00Z", ""), MayOmitFields: true}
+	if err := a.Apply(ctx, stale); err != nil {
+		t.Fatalf("stale partial record: %v", err)
+	}
+
+	// The same record read from Auth0 is complete, so the field was cleared.
+	upsert(t, a, string(partial.Record))
+	want := append(slices.Clone(before), SubjectPrefix+eventMeetingEmailChanged, SubjectPrefix+eventProfileUpdated)
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 // An account whose subject has no auth0| prefix publishes its deletion and its
 // merge when the applier accepts any base account.
 func TestDeleteAnyBaseAccount(t *testing.T) {
