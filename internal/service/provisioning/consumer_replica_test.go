@@ -136,6 +136,35 @@ func TestConsumerReplica(t *testing.T) {
 		assert.Equal(t, []string{"o1"}, offsets.saves)
 	})
 
+	// Delivery is at-least-once, so a reconnect can replay the event that was
+	// just given up on ahead of the one now failing.
+	for name, consumer := range map[string]func(OffsetStore) *Consumer{
+		"the replica": func(offsets OffsetStore) *Consumer {
+			return newReplicaConsumer(t, &mockReplica{err: errors.New("violates check constraint")}, offsets)
+		},
+		"provisioning": func(offsets OffsetStore) *Consumer {
+			return newReplicaConsumer(t, &mockReplica{}, offsets, WithProvisioner(&mockProvisioner{err: errors.New("CDP unavailable")}))
+		},
+	} {
+		t.Run("two bad events in a row are both moved past by "+name, func(t *testing.T) {
+			offsets := &mockOffsetStore{}
+			consumer := consumer(offsets)
+			first, second := userEvent("o1", "auth0|1"), userEvent("o2", "auth0|2")
+
+			for range maxEventAttempts - 1 {
+				require.Error(t, consumer.handle(ctx, first))
+			}
+			require.NoError(t, consumer.handle(ctx, first))
+
+			for range maxEventAttempts - 1 {
+				require.Error(t, consumer.handle(ctx, second))
+				require.NoError(t, consumer.handle(ctx, first), "an event already given up on must not block again")
+			}
+			require.NoError(t, consumer.handle(ctx, second))
+			assert.Equal(t, "o2", offsets.saves[len(offsets.saves)-1])
+		})
+	}
+
 	for _, eventType := range []string{EventTypeUserDeleted, EventTypeUserUpdated} {
 		t.Run(eventType+" outlasts a database outage", func(t *testing.T) {
 			replica, offsets := &mockReplica{err: io.ErrUnexpectedEOF}, &mockOffsetStore{}

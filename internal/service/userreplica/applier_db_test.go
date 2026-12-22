@@ -195,6 +195,65 @@ func TestSubByUsernameIgnoresIdentityID(t *testing.T) {
 	}
 }
 
+// The username of a merged-away account resolves to the live account it ended
+// up in, and never to a deleted one.
+func TestSubByUsernameFollowsMerges(t *testing.T) {
+	const from, into, final = "auth0|a", "auth0|b", "auth0|c"
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, a *Applier)
+		want  string
+	}{
+		{"merged account", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, from)
+		}, into},
+		{"survivor merged away later", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, from)
+			markMerge(t, a, into, final)
+			remove(t, a, into)
+		}, final},
+		{"survivor deleted later", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, from)
+			remove(t, a, into)
+		}, ""},
+		{"username taken by a new account", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, from)
+			upsert(t, a, account("auth0|new", "a"))
+		}, "auth0|new"},
+		{"username merged away twice", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, from)
+			upsert(t, a, account("auth0|new", "a"))
+			markMerge(t, a, "auth0|new", final)
+			later := json.RawMessage(`{"user_id":"auth0|new","deleted_at":"2026-03-01T00:00:00Z"}`)
+			if err := a.Apply(context.Background(), Change{Kind: KindDelete, Record: later}); err != nil {
+				t.Fatal(err)
+			}
+		}, final},
+		{"plain deletion", func(t *testing.T, a *Applier) {
+			remove(t, a, from)
+		}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _ := testDB(t)
+			for sub, username := range map[string]string{from: "a", into: "b", final: "c"} {
+				upsert(t, a, account(sub, username))
+			}
+			tt.setup(t, a)
+
+			sub, found, err := a.SubByUsername(context.Background(), "a")
+			if err != nil || sub != tt.want || found != (tt.want != "") {
+				t.Errorf("SubByUsername = %q %v %v, want %q", sub, found, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestMergeSurvivor(t *testing.T) {
 	const from, into, final = "auth0|a", "auth0|b", "auth0|c"
 	tests := []struct {

@@ -572,7 +572,6 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 				"attempts", maxEventAttempts,
 			)
 			c.count(ctx, event, request.UserID, "abandoned")
-			c.provisionAttempts.forget()
 			return c.advance(ctx, message.Offset)
 		}
 
@@ -652,8 +651,8 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 			"event_id", event.ID,
 			"attempts", maxEventAttempts,
 		)
-		// The count is kept. Provisioning can still fail on this event and
-		// replay it, and the replica must not start blocking it again.
+		// Provisioning can still fail on this event and replay it. The replica
+		// remembers giving up on it and does not start blocking it again.
 		return nil
 	}
 
@@ -677,8 +676,8 @@ func (c *Consumer) restartFromReplayWindow(ctx context.Context) bool {
 		return false
 	}
 
-	c.replicaAttempts.forget()
-	c.provisionAttempts.forget()
+	c.replicaAttempts = attempts{}
+	c.provisionAttempts = attempts{}
 	c.forgetBarrenOffset()
 	return true
 }
@@ -788,27 +787,47 @@ func (c *Consumer) advance(ctx context.Context, offset string) error {
 	return nil
 }
 
-// attempts counts the failures of one event, identified by its offset.
+// attempts counts the failures of the event being retried, identified by its
+// offset, and remembers the events already given up on.
+//
+// Delivery is at-least-once, so a reconnect can replay an event that was given
+// up on ahead of the one now failing. Were it counted again it would take over
+// the count, and two bad events in a row would keep resetting each other and
+// block the stream. The set only grows by events that were dropped, and is
+// cleared by a restart from the replay window.
 type attempts struct {
-	offset string
-	count  int
+	offset    string
+	count     int
+	abandoned map[string]struct{}
 }
 
 // exhausted records a failure at this offset, and reports whether it has now
-// failed too many times to keep blocking the stream on it.
+// failed too many times to keep blocking the stream on it. Once it has, every
+// later failure at the offset reports the same without disturbing the count.
 func (a *attempts) exhausted(offset string) bool {
+	if _, ok := a.abandoned[offset]; ok {
+		return true
+	}
 	if a.offset != offset {
 		a.offset = offset
 		a.count = 0
 	}
 	a.count++
-	return a.count >= maxEventAttempts
+	if a.count < maxEventAttempts {
+		return false
+	}
+	if a.abandoned == nil {
+		a.abandoned = map[string]struct{}{}
+	}
+	a.abandoned[offset] = struct{}{}
+	a.forget()
+	return true
 }
 
-// forget resets the retry bookkeeping. It does not touch the stored offset —
-// clearing that is OffsetStore.Clear.
+// forget stops counting the event being retried. It does not touch the stored
+// offset — clearing that is OffsetStore.Clear.
 func (a *attempts) forget() {
-	*a = attempts{}
+	a.offset, a.count = "", 0
 }
 
 // count emits the delivery trace.

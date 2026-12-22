@@ -255,7 +255,9 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 	var survivor snapshot
 	merged := false
 	if stored.MergeInProgress && stored.MergedIntoSub.Valid {
-		survivor, merged, err = a.survivor(ctx, queries, incoming.Sub, stored.MergedIntoSub.String)
+		// Each row is locked so the merge event is queued after any update to
+		// the survivor that is still committing.
+		survivor, merged, err = a.survivor(ctx, queries.GetUserForUpdate, incoming.Sub, stored.MergedIntoSub.String)
 		if err != nil {
 			return err
 		}
@@ -314,14 +316,13 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 // accounts were merged into each other. MarkMerge only accepts a survivor the
 // replica holds, so a missing one is never merely late.
 //
-// Each row is locked so the merge event is queued after any update to the
-// survivor that is still committing.
-func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, from, into string) (snapshot, bool, error) {
+// get reads a row by subject, with or without locking it.
+func (a *Applier) survivor(ctx context.Context, get func(context.Context, string) (sqlcgen.UserReplica, error), from, into string) (snapshot, bool, error) {
 	seen := map[string]bool{from: true}
 	sub := into
 	for !seen[sub] {
 		seen[sub] = true
-		row, err := queries.GetUserForUpdate(ctx, sub)
+		row, err := get(ctx, sub)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return snapshot{}, false, nil
 		}
@@ -441,20 +442,34 @@ func firstTime(times ...time.Time) time.Time {
 	return time.Time{}
 }
 
-// SubByUsername returns the subject of the live account with the username. It
-// reports false when the replica holds none.
+// SubByUsername returns the subject of the live account with the username, or,
+// for the username of an account that was merged away, the subject of the live
+// account it was merged into. It reports false when the replica holds neither.
 func (a *Applier) SubByUsername(ctx context.Context, username string) (string, bool, error) {
 	params := sqlcgen.FindUserByUsernameParams{Username: username}
 	if !a.anyBaseAccount {
 		params.SubPrefix = authSubPrefix
 		params.Connection = constants.DatabaseConnection
 	}
-	row, err := sqlcgen.New(a.db).FindUserByUsername(ctx, params)
+	queries := sqlcgen.New(a.db)
+	row, err := queries.FindUserByUsername(ctx, params)
+	if err == nil {
+		return row.Sub, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", false, fmt.Errorf("find user by username: %w", err)
+	}
+
+	merged, err := queries.ResolveMergedUsername(ctx, pgtype.Text{String: username, Valid: true})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("find user by username: %w", err)
+		return "", false, fmt.Errorf("find merged user by username: %w", err)
 	}
-	return row.Sub, true, nil
+	survivor, found, err := a.survivor(ctx, queries.GetUser, "", merged.String)
+	if err != nil || !found {
+		return "", false, err
+	}
+	return survivor.Sub, true, nil
 }

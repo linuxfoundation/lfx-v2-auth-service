@@ -334,6 +334,7 @@ func (q *Queries) PurgeTombstones(ctx context.Context, cutoff pgtype.Timestamptz
 const resolveMergedUsername = `-- name: ResolveMergedUsername :one
 SELECT merged_into_sub FROM user_replica
 WHERE merged_username = $1 AND deleted_at IS NOT NULL AND merged_into_sub IS NOT NULL
+ORDER BY deleted_at DESC
 LIMIT 1
 `
 

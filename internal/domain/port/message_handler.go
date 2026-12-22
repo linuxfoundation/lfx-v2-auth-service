@@ -88,7 +88,8 @@ type PasswordManagementHandler interface {
 }
 
 // UsernameResolver resolves a username to the subject of its account from the
-// user replica. It reports false when the replica holds no such account.
+// user replica. The username of a merged-away account resolves to the account it
+// was merged into. It reports false when the replica holds neither.
 type UsernameResolver interface {
 	SubByUsername(ctx context.Context, username string) (string, bool, error)
 }
