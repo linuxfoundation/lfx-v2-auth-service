@@ -168,6 +168,14 @@ func (a *Applier) Apply(ctx context.Context, change Change) error {
 	return nil
 }
 
+// parseStored reads a record from the replica, applying the applier's own rule
+// for what counts as a base account.
+func (a *Applier) parseStored(record json.RawMessage) (snapshot, error) {
+	stored, err := parseSnapshot(record)
+	stored.anyBase = a.anyBaseAccount
+	return stored, err
+}
+
 func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change Change, incoming snapshot) error {
 	updatedAt := firstTime(incoming.UpdatedAt, change.EventTime, a.now())
 
@@ -193,8 +201,14 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 
 	previous := snapshot{Profile: map[string]string{}}
 	if found {
-		if previous, err = parseSnapshot(stored.UserData); err != nil {
-			return fmt.Errorf("read stored user record: %w", err)
+		known, parseErr := a.parseStored(stored.UserData)
+		if parseErr != nil {
+			return fmt.Errorf("read stored user record: %w", parseErr)
+		}
+		// Nothing was announced for a user stored without an LFID, so all of
+		// its state is new to consumers.
+		if known.hasLFID() {
+			previous = known
 		}
 		err = queries.UpdateUser(ctx, sqlcgen.UpdateUserParams{
 			Sub: incoming.Sub, UpdatedAt: timestamp(updatedAt), UserData: record,
@@ -247,7 +261,7 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 		return nil
 	}
 
-	previous, err := parseSnapshot(stored.UserData)
+	previous, err := a.parseStored(stored.UserData)
 	if err != nil {
 		return fmt.Errorf("read stored user record: %w", err)
 	}
@@ -330,12 +344,11 @@ func (a *Applier) survivor(ctx context.Context, get func(context.Context, string
 			return snapshot{}, false, fmt.Errorf("read the surviving user of a merge: %w", err)
 		}
 		if !row.DeletedAt.Valid {
-			survivor, err := parseSnapshot(row.UserData)
+			survivor, err := a.parseStored(row.UserData)
 			if err != nil {
 				return snapshot{}, false, fmt.Errorf("read the surviving user record: %w", err)
 			}
 			survivor.Sub = row.Sub
-			survivor.anyBase = a.anyBaseAccount
 			return survivor, true, nil
 		}
 		if !row.MergedIntoSub.Valid {
@@ -418,11 +431,10 @@ func (a *Applier) requireLiveBaseAccount(ctx context.Context, queries *sqlcgen.Q
 	if row.DeletedAt.Valid || row.UserData == nil {
 		return errs.NewNotFound("user to merge was not found")
 	}
-	user, err := parseSnapshot(row.UserData)
+	user, err := a.parseStored(row.UserData)
 	if err != nil {
 		return fmt.Errorf("read user record to merge: %w", err)
 	}
-	user.anyBase = a.anyBaseAccount
 	if !user.hasLFID() {
 		return errs.NewValidation("user to merge is not an account with an LFID")
 	}
