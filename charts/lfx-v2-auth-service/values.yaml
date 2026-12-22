@@ -271,7 +271,9 @@ database:
   # environment at start, so a rotation needs a rolling restart (for example
   # with the reloader.stakater.com/auto annotation set in `annotations`).
   external:
-    # secretName is the Secret holding the connection details.
+    # secretName is the Secret holding the connection details. Leave it empty
+    # only to run without a database, or when DATABASE_URL or PGHOST is set in
+    # app.environment or app.extraEnv.
     secretName: ""
     # shape selects how the connection is read from the Secret:
     #   "fields" - separate host/port/username/password/dbname keys (the
@@ -288,6 +290,22 @@ database:
       username: username
       password: password
       dbname: dbname
+    # sslMode is the TLS mode of the connection, rendered as PGSSLMODE. A
+    # sslmode inside a connection string takes precedence.
+    #   "require"     - (default) encrypts and refuses a server without TLS, but
+    #                   does not verify its certificate unless caBundle is set.
+    #   "verify-full" - also verifies the certificate and the host name. RDS
+    #                   needs caBundle for this; without it every connection
+    #                   is refused.
+    sslMode: require
+    # caBundle mounts a ConfigMap with the database's root certificates and
+    # points PGSSLROOTCERT at it. The ConfigMap must already exist in the
+    # release namespace. The defaults match the aws-rds-ca trust-manager Bundle
+    # in lfx-v2-argocd, whose namespace selector must include this release's.
+    caBundle:
+      existingConfigMap: ""
+      key: rds-ca-bundle.pem
+      mountPath: /etc/ssl/rds-ca
 
 # serviceAccount is the configuration for the Kubernetes service account
 ## This will be used only if the USER_REPOSITORY_TYPE is authelia

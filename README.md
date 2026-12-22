@@ -106,11 +106,24 @@ cluster), `cluster+database` (also renders the Cluster), or `external` (an
 existing Secret, as in all deployed environments). For local development
 without Kubernetes, `make db-local` starts a throwaway Postgres.
 
+In `external` mode the chart sets `PGSSLMODE` from `database.external.sslMode`,
+which defaults to `require`: the connection is encrypted, but the server is not
+verified. To verify it, set `database.external.caBundle.existingConfigMap` to a
+ConfigMap with the database's root certificates and `sslMode` to `verify-full`.
+
+> [!IMPORTANT]
+> Do not configure the database in an environment until its v1-to-Auth0
+> `user_metadata` backfill, including `user_metadata.meeting_email`, has
+> completed. The replica records whatever Auth0 holds as its baseline, so a
+> metadata migration that runs afterwards is published as a flood of change
+> events.
+
 When a database is configured it is required: the service fails to start if it
-cannot connect or migrate, and `/readyz` fails while the database does not
-answer. With the Auth0 user repository, a configured database also starts the
-Auth0 events consumer, which keeps the replica current; CDP provisioning is
-added only when `PROVISIONING_CONSUMER_ENABLED` is `true`.
+cannot connect or migrate, and `/readyz` fails until the replica has started and
+while the database does not answer. `/readyz` also fails while the service is not
+connected to NATS. With the Auth0 user repository, a configured
+database also starts the Auth0 events consumer, which keeps the replica current;
+CDP provisioning is added only when `PROVISIONING_CONSUMER_ENABLED` is `true`.
 
 ##### Auth0 Configuration
 

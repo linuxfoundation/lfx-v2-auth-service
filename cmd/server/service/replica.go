@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,8 +21,13 @@ import (
 const replicaReadyTimeout = 2 * time.Second
 
 // activeReplica is the replica the service runs with, nil when none is
-// configured. The readiness check reads it.
-var activeReplica *userReplica
+// configured or it has not started yet. It is atomic because the health server
+// is already answering readiness checks while startup sets it.
+var activeReplica atomic.Pointer[userReplica]
+
+// errReplicaNotStarted reports a configured database that startup has not
+// connected and migrated yet.
+var errReplicaNotStarted = errors.New("the user replica has not started")
 
 // userReplica is the user replica and its outbox relay, which exist only when
 // a database is configured.
@@ -54,6 +60,19 @@ func newUserReplica(ctx context.Context, opts ...userreplica.ApplierOption) (*us
 	}
 
 	return &userReplica{pool: pool, applier: userreplica.NewApplier(pool, opts...)}, nil
+}
+
+// replicaReady reports whether the user replica can serve. A configured
+// database is not ready until its replica has started; without one there is
+// nothing to wait for.
+func replicaReady(ctx context.Context) error {
+	if replica := activeReplica.Load(); replica != nil {
+		return replica.ready(ctx)
+	}
+	if _, err := postgres.DSNFromEnv(); errors.Is(err, postgres.ErrNotConfigured) {
+		return nil
+	}
+	return errReplicaNotStarted
 }
 
 // ready reports whether the database answers.

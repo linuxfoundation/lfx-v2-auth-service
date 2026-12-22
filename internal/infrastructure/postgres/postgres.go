@@ -17,6 +17,7 @@ import (
 	// The pgx5 driver registers the "pgx5" database scheme.
 	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres/migrations"
@@ -63,6 +64,17 @@ func DSNFromEnv() (string, error) {
 	return u.String(), nil
 }
 
+// connectError adds msg to the cause of a failed connection, which names the
+// host, user and database but never the password. A connection string that does
+// not parse is reported without its cause, because pgx quotes the string there.
+func connectError(msg string, err error) error {
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		return fmt.Errorf("%s: invalid database configuration", msg)
+	}
+	return fmt.Errorf("%s: %w", msg, err)
+}
+
 // NewPool opens a connection pool and verifies connectivity. Errors never
 // include the DSN.
 func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
@@ -72,11 +84,11 @@ func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, errors.New("open database pool failed")
+		return nil, connectError("open database pool", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("ping database: %w", errors.Unwrap(err))
+		return nil, connectError("ping database", err)
 	}
 	return pool, nil
 }
@@ -96,7 +108,7 @@ func Migrate(dsn string) error {
 	u.Scheme = "pgx5"
 	m, err := migrate.NewWithSourceInstance("iofs", src, u.String())
 	if err != nil {
-		return errors.New("initialize migrator failed")
+		return connectError("initialize migrator", err)
 	}
 	defer func() { _, _ = m.Close() }()
 
