@@ -49,21 +49,26 @@ type tally struct {
 // is counted and logged, and the run continues.
 func backfill(ctx context.Context, walk func(context.Context, func(json.RawMessage) error) error, a applier, silent, dryRun bool, limit int) (tally, error) {
 	var t tally
-	err := walk(ctx, func(raw json.RawMessage) error {
-		if limit > 0 && t.Seen >= limit {
-			return errLimitReached
-		}
+	visit := func(raw json.RawMessage) {
 		t.Seen++
 		if dryRun {
-			return nil
+			return
 		}
 		change := userreplica.Change{Kind: userreplica.KindUpsert, Record: raw, Silent: silent}
 		if err := a.Apply(ctx, change); err != nil {
 			t.Failed++
 			slog.WarnContext(ctx, "could not apply a user to the replica", "error", err)
-			return nil
+			return
 		}
 		t.Applied++
+	}
+	err := walk(ctx, func(raw json.RawMessage) error {
+		visit(raw)
+		// Stop on the last wanted user rather than on the one after it, so the
+		// walker does not go on to read pages the run will not use.
+		if limit > 0 && t.Seen >= limit {
+			return errLimitReached
+		}
 		return nil
 	})
 	if errors.Is(err, errLimitReached) {

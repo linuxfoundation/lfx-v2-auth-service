@@ -605,11 +605,14 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 
 // applyReplica applies the event to the user replica.
 //
-// A failure ends the connection so the event is retried, up to the same
-// ceiling as provisioning: past it the event is dropped, because the replica
-// recovers from the user's next event and a poisoned event must not wedge the
-// stream for everyone behind it. It returns nil when the event is dropped or
-// applied, and the error when the connection should end.
+// A failure ends the connection so the event is retried. While the database is
+// unavailable the event waits for it and no attempt is counted: no event behind
+// it could be applied either, and a deletion that is dropped leaves the user's
+// data in the replica for good, since a deleted user has no next event. Any
+// other failure is retried up to the same ceiling as provisioning, past which
+// the event is dropped, because a poisoned event must not wedge the stream for
+// everyone behind it. It returns nil when the event is dropped or applied, and
+// the error when the connection should end.
 func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
 	kind := userreplica.KindUpsert
 	if event.Type == EventTypeUserDeleted {
@@ -629,6 +632,15 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 			"event_id", event.ID,
 		)
 		return nil
+	}
+
+	if userreplica.Unavailable(err) {
+		slog.ErrorContext(ctx, "the replica database is unavailable, reconnecting to retry the event",
+			"error", err,
+			"event_id", event.ID,
+			"event_type", event.Type,
+		)
+		return err
 	}
 
 	if c.exhausted(message.Offset) {

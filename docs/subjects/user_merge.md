@@ -57,3 +57,7 @@ The service marks the merged-away account in the user replica. When the
 identity provider later reports that account's deletion, the service publishes
 `user_merged` (see [Identity Events](../events/identity.md)) instead of
 `user_deleted`.
+
+If the surviving account has itself been merged away by then, the event names
+the account it was merged into. If no surviving account is left, because it was
+deleted first, the service publishes `user_deleted` for the merged-away account.

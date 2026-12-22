@@ -122,13 +122,6 @@ func TestDiff(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got := eventNames(diff(mustSnapshot(t, tt.old), mustSnapshot(t, tt.new)))
-		// The "new user" case has an unordered subset check below.
-		if tt.name == "new user" {
-			if len(got) != 3 {
-				t.Errorf("%s: got %v", tt.name, got)
-			}
-			continue
-		}
 		if !equalStrings(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 		}

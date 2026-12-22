@@ -8,9 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres/sqlcgen"
+	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 )
 
 type recordingPublisher struct {
@@ -28,13 +34,21 @@ func (p *recordingPublisher) PublishJetStream(_ context.Context, subject, msgID 
 	return nil
 }
 
-// testDB connects to the database named by TEST_DATABASE_URL, which must be
-// disposable, and resets the replica tables.
+// testDB connects to the database named by TEST_DATABASE_URL and resets the
+// replica tables. It refuses a database whose name does not contain "test", so
+// a URL exported for another purpose is never emptied.
 func testDB(t *testing.T) (*Applier, DB) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("TEST_DATABASE_URL is not a valid database URL")
+	}
+	if !strings.Contains(config.Database, "test") {
+		t.Fatalf("refusing to empty database %q: its name must contain \"test\"", config.Database)
 	}
 	if err := postgres.Migrate(dsn); err != nil {
 		t.Fatal(err)
@@ -129,6 +143,197 @@ func TestApplierLifecycle(t *testing.T) {
 	upsert(t, a, rec("auth0|3", "three", "2026-03-01T00:00:00Z", ""))
 	if got := len(outboxSubjects(t, db)); got != before+1 {
 		t.Error("an event after deletion must be ignored")
+	}
+}
+
+// account renders a base account whose database identity ID is not its username.
+func account(sub, username string) string {
+	return `{"user_id":"` + sub + `","username":"` + username + `","email":"` + username + `@x.com","email_verified":true,
+		"updated_at":"2026-01-01T00:00:00Z",
+		"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"opaque-` + username + `"}]}`
+}
+
+func remove(t *testing.T, a *Applier, sub string) {
+	t.Helper()
+	record := json.RawMessage(`{"user_id":"` + sub + `","deleted_at":"2026-02-01T00:00:00Z"}`)
+	if err := a.Apply(context.Background(), Change{Kind: KindDelete, Record: record}); err != nil {
+		t.Fatalf("delete %s: %v", sub, err)
+	}
+}
+
+func markMerge(t *testing.T, a *Applier, from, into string) {
+	t.Helper()
+	if err := a.MarkMerge(context.Background(), from, into); err != nil {
+		t.Fatalf("mark %s into %s: %v", from, into, err)
+	}
+}
+
+// lastEvent returns the subject and the envelope's user of the newest event.
+func lastEvent(t *testing.T, db DB) (string, string) {
+	t.Helper()
+	var subject, sub string
+	err := db.QueryRow(context.Background(),
+		"SELECT subject, payload #>> '{user,sub}' FROM identity_event_outbox ORDER BY seq DESC LIMIT 1").Scan(&subject, &sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimPrefix(subject, SubjectPrefix), sub
+}
+
+func TestSubByUsernameIgnoresIdentityID(t *testing.T) {
+	a, _ := testDB(t)
+	upsert(t, a, account("auth0|opaque123", "jdoe"))
+	upsert(t, a, `{"user_id":"github|9","username":"social","updated_at":"2026-01-01T00:00:00Z",
+		"identities":[{"connection":"github","provider":"github","user_id":9}]}`)
+
+	sub, ok, err := a.SubByUsername(context.Background(), "jdoe")
+	if err != nil || !ok || sub != "auth0|opaque123" {
+		t.Errorf("SubByUsername = %q %v %v", sub, ok, err)
+	}
+	if sub, ok, err := a.SubByUsername(context.Background(), "social"); err != nil || ok {
+		t.Errorf("a social account matched: %q %v", sub, err)
+	}
+}
+
+func TestMergeSurvivor(t *testing.T) {
+	const from, into, final = "auth0|a", "auth0|b", "auth0|c"
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, a *Applier)
+		event string
+		user  string
+	}{
+		{"live survivor", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+		}, eventUserMerged, into},
+		{"survivor deleted first", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			remove(t, a, into)
+		}, eventUserDeleted, from},
+		{"survivor merged away first", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			markMerge(t, a, into, final)
+			remove(t, a, into)
+		}, eventUserMerged, final},
+		{"survivor marked but not deleted yet", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			markMerge(t, a, into, final)
+		}, eventUserMerged, into},
+		{"end of the chain deleted", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			markMerge(t, a, into, final)
+			remove(t, a, into)
+			remove(t, a, final)
+		}, eventUserDeleted, from},
+		{"accounts merged into each other", func(t *testing.T, a *Applier) {
+			markMerge(t, a, from, into)
+			markMerge(t, a, into, from)
+			remove(t, a, into)
+		}, eventUserDeleted, from},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, db := testDB(t)
+			for sub, username := range map[string]string{from: "a", into: "b", final: "c"} {
+				upsert(t, a, account(sub, username))
+			}
+			tt.setup(t, a)
+			remove(t, a, from)
+
+			if event, user := lastEvent(t, db); event != tt.event || user != tt.user {
+				t.Errorf("got %s for %s, want %s for %s", event, user, tt.event, tt.user)
+			}
+			row, err := sqlcgen.New(db).GetUser(context.Background(), from)
+			if err != nil || !row.DeletedAt.Valid || row.UserData != nil {
+				t.Errorf("the merged account is still live: %+v %v", row, err)
+			}
+			if merged := tt.event == eventUserMerged; row.MergedIntoSub.Valid != merged || (merged && row.MergedIntoSub.String != tt.user) {
+				t.Errorf("merged_into_sub = %+v", row.MergedIntoSub)
+			}
+		})
+	}
+}
+
+func TestMarkMergeRejectsDeletedSurvivor(t *testing.T) {
+	a, _ := testDB(t)
+	upsert(t, a, account("auth0|a", "a"))
+	upsert(t, a, account("auth0|b", "b"))
+	remove(t, a, "auth0|b")
+
+	var notFound errs.NotFound
+	if err := a.MarkMerge(context.Background(), "auth0|a", "auth0|b"); !errors.As(err, &notFound) {
+		t.Errorf("got %v, want not found", err)
+	}
+}
+
+// A merge waits for a deletion of its survivor that is still committing, so it
+// cannot mark an account that is gone by the time the mark is stored.
+func TestMarkMergeWaitsForSurvivorDeletion(t *testing.T) {
+	a, db := testDB(t)
+	ctx := context.Background()
+	upsert(t, a, account("auth0|a", "a"))
+	upsert(t, a, account("auth0|b", "b"))
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := sqlcgen.New(tx)
+	if err := queries.LockUser(ctx, "auth0|b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.TombstoneUser(ctx, sqlcgen.TombstoneUserParams{Sub: "auth0|b", DeletedAt: timestamp(time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+
+	marked := make(chan error, 1)
+	go func() { marked <- a.MarkMerge(ctx, "auth0|a", "auth0|b") }()
+	select {
+	case err := <-marked:
+		t.Fatalf("the merge did not wait for the deletion: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var notFound errs.NotFound
+	if err := <-marked; !errors.As(err, &notFound) {
+		t.Errorf("got %v, want not found", err)
+	}
+}
+
+func TestPurgeTombstones(t *testing.T) {
+	a, db := testDB(t)
+	ctx := context.Background()
+	for sub, username := range map[string]string{"auth0|gone": "gone", "auth0|merged": "merged", "auth0|kept": "kept"} {
+		upsert(t, a, account(sub, username))
+	}
+	markMerge(t, a, "auth0|merged", "auth0|kept")
+	remove(t, a, "auth0|gone")
+	remove(t, a, "auth0|merged")
+
+	queries := sqlcgen.New(db)
+	purge := func(cutoff string) int64 {
+		at, err := time.Parse(time.DateOnly, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		purged, err := queries.PurgeTombstones(ctx, timestamp(at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return purged
+	}
+	if got := purge("2026-01-15"); got != 0 {
+		t.Errorf("purged %d tombstones newer than the cutoff", got)
+	}
+	if got := purge("2026-03-01"); got != 1 {
+		t.Errorf("purged %d, want only the plain deletion while the survivor is live", got)
+	}
+	remove(t, a, "auth0|kept")
+	if got := purge("2026-03-01"); got != 2 {
+		t.Errorf("purged %d, want the survivor and the account merged into it", got)
 	}
 }
 

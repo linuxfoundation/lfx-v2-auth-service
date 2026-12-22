@@ -14,11 +14,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/postgres/sqlcgen"
@@ -30,6 +33,40 @@ import (
 // TombstoneRetention is how long a deletion tombstone is kept. Auth0's log
 // retention is at most 30 days, so a late event cannot outlive its tombstone.
 const TombstoneRetention = 60 * 24 * time.Hour
+
+// Unavailable reports whether Apply failed because the database could not serve
+// it, rather than because of the change itself. The same change can succeed
+// once the database is back, so a caller should wait for it and not drop it.
+func Unavailable(err error) bool {
+	// A failed connection attempt wraps the server's own error, such as a
+	// rejected password after a rotation, so it is checked first.
+	var connectErr *pgconn.ConnectError
+	if errors.As(err, &connectErr) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// A demoted primary still accepts connections and refuses writes.
+		if pgErr.Code == "25006" {
+			return true
+		}
+		switch pgErr.Code[:min(2, len(pgErr.Code))] {
+		case "08", // connection exception
+			"40", // transaction rollback, such as a deadlock
+			"53", // insufficient resources
+			"57", // operator intervention, such as a shutdown
+			"58": // system error
+			return true
+		}
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		pgconn.SafeToRetry(err)
+}
 
 // Kind is the type of change an Auth0 event reports.
 type Kind string
@@ -210,34 +247,41 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 		return fmt.Errorf("read stored user record: %w", err)
 	}
 
-	var event *pendingEvent
 	var survivor snapshot
-	merged := stored.MergeInProgress && stored.MergedIntoSub.Valid
-	if previous.hasLFID() {
-		if merged {
-			survivor, err = a.survivor(ctx, queries, stored.MergedIntoSub.String)
-			if err != nil {
-				return err
-			}
-			if survivor.hasLFID() {
-				event = &pendingEvent{Name: eventUserMerged, Data: map[string]any{
-					"merged_user": map[string]any{"sub": previous.Sub, "username": previous.Username},
-				}}
-			} else {
-				slog.WarnContext(ctx, "the surviving user of a merge has no LFID, no identity event is published for the merge",
-					"user_id", redaction.Redact(stored.MergedIntoSub.String),
-				)
-			}
-		} else {
-			event = &pendingEvent{Name: eventUserDeleted}
+	merged := false
+	if stored.MergeInProgress && stored.MergedIntoSub.Valid {
+		survivor, merged, err = a.survivor(ctx, queries, incoming.Sub, stored.MergedIntoSub.String)
+		if err != nil {
+			return err
 		}
+		if !merged {
+			slog.WarnContext(ctx, "a merge has no surviving user left, recording the merged user as deleted",
+				"user_id", redaction.Redact(incoming.Sub),
+				"merged_into_user_id", redaction.Redact(stored.MergedIntoSub.String),
+			)
+		}
+	}
+
+	var event *pendingEvent
+	switch {
+	case !previous.hasLFID():
+	case !merged:
+		event = &pendingEvent{Name: eventUserDeleted}
+	case survivor.hasLFID():
+		event = &pendingEvent{Name: eventUserMerged, Data: map[string]any{
+			"merged_user": map[string]any{"sub": previous.Sub, "username": previous.Username},
+		}}
+	default:
+		slog.WarnContext(ctx, "the surviving user of a merge has no LFID, no identity event is published for the merge",
+			"user_id", redaction.Redact(survivor.Sub),
+		)
 	}
 
 	if merged {
 		err = queries.TombstoneMergedUser(ctx, sqlcgen.TombstoneMergedUserParams{
 			Sub:            incoming.Sub,
 			DeletedAt:      timestamp(deletedAt),
-			MergedIntoSub:  stored.MergedIntoSub,
+			MergedIntoSub:  pgtype.Text{String: survivor.Sub, Valid: true},
 			MergedUsername: pgtype.Text{String: previous.Username, Valid: previous.Username != ""},
 		})
 	} else {
@@ -258,25 +302,42 @@ func (a *Applier) delete(ctx context.Context, queries *sqlcgen.Queries, change C
 	return a.enqueue(ctx, queries, previous.Sub, previous.Username, deletedAt, []pendingEvent{*event})
 }
 
-// survivor reads the account a merge folded into. The event's envelope names
-// it, so a merge whose survivor is not in the replica yet is retried rather
-// than published without it. The row is locked so the merge event is queued
-// after any update to the survivor that is still committing.
-func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, sub string) (snapshot, error) {
-	row, err := queries.GetUserForUpdate(ctx, sub)
-	if err != nil {
-		return snapshot{}, fmt.Errorf("read the surviving user of a merge: %w", err)
+// survivor returns the live account that the account from was merged into. The
+// event's envelope names it. An account that was itself merged away since is
+// followed to the account it was merged into. It reports false when no live
+// account is left: the last one was deleted, its tombstone was purged, or the
+// accounts were merged into each other. MarkMerge only accepts a survivor the
+// replica holds, so a missing one is never merely late.
+//
+// Each row is locked so the merge event is queued after any update to the
+// survivor that is still committing.
+func (a *Applier) survivor(ctx context.Context, queries *sqlcgen.Queries, from, into string) (snapshot, bool, error) {
+	seen := map[string]bool{from: true}
+	sub := into
+	for !seen[sub] {
+		seen[sub] = true
+		row, err := queries.GetUserForUpdate(ctx, sub)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return snapshot{}, false, nil
+		}
+		if err != nil {
+			return snapshot{}, false, fmt.Errorf("read the surviving user of a merge: %w", err)
+		}
+		if !row.DeletedAt.Valid {
+			survivor, err := parseSnapshot(row.UserData)
+			if err != nil {
+				return snapshot{}, false, fmt.Errorf("read the surviving user record: %w", err)
+			}
+			survivor.Sub = row.Sub
+			survivor.anyBase = a.anyBaseAccount
+			return survivor, true, nil
+		}
+		if !row.MergedIntoSub.Valid {
+			return snapshot{}, false, nil
+		}
+		sub = row.MergedIntoSub.String
 	}
-	if row.DeletedAt.Valid {
-		return snapshot{}, fmt.Errorf("the surviving user of a merge is deleted")
-	}
-	survivor, err := parseSnapshot(row.UserData)
-	if err != nil {
-		return snapshot{}, fmt.Errorf("read the surviving user record: %w", err)
-	}
-	survivor.Sub = row.Sub
-	survivor.anyBase = a.anyBaseAccount
-	return survivor, nil
+	return snapshot{}, false, nil
 }
 
 func (a *Applier) enqueue(ctx context.Context, queries *sqlcgen.Queries, sub, username string, occurredAt time.Time, events []pendingEvent) error {
@@ -303,7 +364,21 @@ func (a *Applier) MarkMerge(ctx context.Context, from, into string) error {
 	if from == "" || into == "" || from == into {
 		return errs.NewValidation("a merge needs two different user IDs")
 	}
-	queries := sqlcgen.New(a.db)
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin merge transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Both accounts stay locked until the mark commits, so neither can be
+	// deleted between the check and the mark. The locks are taken in a fixed
+	// order so that two notifications naming the same accounts cannot deadlock.
+	queries := sqlcgen.New(tx)
+	for _, sub := range []string{min(from, into), max(from, into)} {
+		if err := queries.LockUser(ctx, sub); err != nil {
+			return fmt.Errorf("lock user to merge: %w", err)
+		}
+	}
 	for _, sub := range []string{from, into} {
 		if err := a.requireLiveBaseAccount(ctx, queries, sub); err != nil {
 			return err
@@ -317,6 +392,9 @@ func (a *Applier) MarkMerge(ctx context.Context, from, into string) error {
 	}
 	if rows == 0 {
 		return errs.NewNotFound("user to merge was not found")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit merge transaction: %w", err)
 	}
 	return nil
 }

@@ -57,6 +57,32 @@ func TestBackfillDryRunWritesNothing(t *testing.T) {
 	}
 }
 
+// The walk must stop on the last wanted user: going on to the next one can read
+// further pages, and fail on them, after the requested work is done.
+func TestBackfillStopsOnTheLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		dryRun bool
+		failOn string
+		want   tally
+	}{
+		{"applied", false, "", tally{Seen: 2, Applied: 2}},
+		{"last one failed", false, `{"b":2}`, tally{Seen: 2, Applied: 1, Failed: 1}},
+		{"dry run", true, "", tally{Seen: 2}},
+	} {
+		walk := func(ctx context.Context, visit func(json.RawMessage) error) error {
+			if err := walkOf(`{"a":1}`, `{"b":2}`)(ctx, visit); err != nil {
+				return err
+			}
+			return errors.New("the walk went on past the limit")
+		}
+		got, err := backfill(context.Background(), walk, &fakeApplier{failOn: tt.failOn}, true, tt.dryRun, 2)
+		if err != nil || got != tt.want {
+			t.Errorf("%s: got %+v %v", tt.name, got, err)
+		}
+	}
+}
+
 func TestBackfillLimitAndFailures(t *testing.T) {
 	a := &fakeApplier{failOn: `{"bad":true}`}
 	got, err := backfill(context.Background(), walkOf(`{"bad":true}`, `{"ok":1}`, `{"ok":2}`), a, true, false, 2)

@@ -1,3 +1,6 @@
+-- Copyright The Linux Foundation and each contributor to LFX.
+-- SPDX-License-Identifier: MIT
+
 -- name: GetUserForUpdate :one
 SELECT * FROM user_replica WHERE sub = $1 FOR UPDATE;
 
@@ -15,7 +18,8 @@ UPDATE user_replica
 SET user_data = NULL,
     deleted_at = $2,
     updated_at = $2,
-    merge_in_progress = false
+    merge_in_progress = false,
+    merged_into_sub = NULL
 WHERE sub = $1;
 
 -- name: TombstoneMergedUser :exec
@@ -98,11 +102,12 @@ WHERE user_data -> 'identities' @> jsonb_build_array(
 SELECT * FROM user_replica
 WHERE user_replica_verified_emails(user_data) @> ARRAY[lower(sqlc.arg(email)::text)];
 
--- A base account is the Auth0 user whose root identity, identities[0], is the
--- database connection and whose user_id is the username. Social and other
--- accounts can carry the same username and must not match. An empty
--- sub_prefix and connection disable those checks, for providers whose accounts
--- are not shaped that way.
+-- The LFID is the root username of a base account: the Auth0 user whose root
+-- identity, identities[0], is the database connection. That identity's own
+-- user_id need not equal the username and is not compared. Social and other
+-- accounts can carry the same username and must not match. An empty sub_prefix
+-- and connection disable those checks, for providers whose accounts are not
+-- shaped that way.
 -- name: FindUserByUsername :one
 SELECT * FROM user_replica
 WHERE user_data ->> 'username' = sqlc.arg(username)::text
@@ -110,8 +115,5 @@ WHERE user_data ->> 'username' = sqlc.arg(username)::text
   AND starts_with(user_data ->> 'user_id', sqlc.arg(sub_prefix)::text)
   AND (
     sqlc.arg(connection)::text = ''
-    OR (
-      user_data #>> '{identities,0,connection}' = sqlc.arg(connection)::text
-      AND user_data #>> '{identities,0,user_id}' = sqlc.arg(username)::text
-    )
+    OR user_data #>> '{identities,0,connection}' = sqlc.arg(connection)::text
   );
