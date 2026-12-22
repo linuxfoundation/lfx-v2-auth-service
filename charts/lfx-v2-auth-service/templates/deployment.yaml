@@ -30,7 +30,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if or (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") (include "lfx-v2-auth-service.eventsConsumerEnabled" .) }}
+      {{- if or (eq (include "lfx-v2-auth-service.repositoryType" .) "authelia") (include "lfx-v2-auth-service.eventsConsumerEnabled" .) }}
       serviceAccountName: {{ .Chart.Name }}
       {{- end }}
       containers:

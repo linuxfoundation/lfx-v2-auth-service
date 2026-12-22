@@ -334,6 +334,8 @@ app:
     # Repository type for user management
     # It can be authelia, auth0 or mock
     # If not set, it will default to mock
+    # The chart uses it to decide which resources to create, so it must be a
+    # plain value here or in extraEnv, not a valueFrom reference
     USER_REPOSITORY_TYPE:
       value: mock
 

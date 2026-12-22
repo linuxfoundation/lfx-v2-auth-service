@@ -459,7 +459,7 @@ func TestConsumerHandle(t *testing.T) {
 		}
 
 		assert.Empty(t, offsets.saves, "the event must still be there once the budget frees up")
-		assert.Zero(t, consumer.failedCount, "no attempt may be charged to the event")
+		assert.Zero(t, consumer.provisionAttempts.count, "no attempt may be charged to the event")
 	})
 
 	t.Run("an ordinary failure after a rate limit still reaches the ceiling", func(t *testing.T) {

@@ -30,6 +30,29 @@ a DATABASE_URL or PGHOST set in app.environment or app.extraEnv.
 {{- end -}}
 
 {{- /*
+Renders the USER_REPOSITORY_TYPE the container gets. app.extraEnv is rendered
+after app.environment, and the last entry with a name is the one that applies.
+The type decides which resources are created, so it must be known at render
+time: a valueFrom reference fails the render rather than silently leaving them
+out.
+*/ -}}
+{{- define "lfx-v2-auth-service.repositoryType" -}}
+{{- $config := default dict .Values.app.environment.USER_REPOSITORY_TYPE -}}
+{{- $type := default "" $config.value -}}
+{{- $reference := and (not $config.value) $config.valueFrom -}}
+{{- range .Values.app.extraEnv -}}
+{{- if eq .name "USER_REPOSITORY_TYPE" -}}
+{{- $type = default "" .value -}}
+{{- $reference = .valueFrom -}}
+{{- end -}}
+{{- end -}}
+{{- if $reference -}}
+{{- fail "USER_REPOSITORY_TYPE must be a plain value, not a valueFrom reference: the chart uses it to decide which resources to create" -}}
+{{- end -}}
+{{- $type -}}
+{{- end -}}
+
+{{- /*
 Renders "true" when the Auth0 events consumer runs: either CDP provisioning is
 enabled, or a database is configured for the user replica and the user
 repository is Auth0 (no other repository serves the users it reports). The
@@ -37,6 +60,6 @@ consumer needs the cursor bucket, the ServiceAccount and the Lease RBAC.
 */ -}}
 {{- define "lfx-v2-auth-service.eventsConsumerEnabled" -}}
 {{- $database := include "lfx-v2-auth-service.databaseConfigured" . -}}
-{{- $auth0 := eq .Values.app.environment.USER_REPOSITORY_TYPE.value "auth0" -}}
+{{- $auth0 := eq (include "lfx-v2-auth-service.repositoryType" .) "auth0" -}}
 {{- if or .Values.provisioningConsumer.enabled (and $database $auth0) -}}true{{- end -}}
 {{- end -}}

@@ -119,6 +119,23 @@ func TestConsumerReplica(t *testing.T) {
 		assert.Equal(t, []string{"o1"}, offsets.saves)
 	})
 
+	t.Run("an event that fails in the replica and in provisioning is moved past", func(t *testing.T) {
+		replica, offsets := &mockReplica{err: errors.New("violates check constraint")}, &mockOffsetStore{}
+		provisioner := &mockProvisioner{err: errors.New("CDP unavailable")}
+		consumer := newReplicaConsumer(t, replica, offsets, WithProvisioner(provisioner))
+		event := replicaEvent(EventTypeUserUpdated, `{"user_id":"auth0|1","username":"psmith","email":"p@example.com","email_verified":true}`)
+
+		// The delivery on which the replica gives up is provisioning's first.
+		for range 2*maxEventAttempts - 2 {
+			require.Error(t, consumer.handle(ctx, event))
+		}
+		assert.Empty(t, offsets.saves)
+
+		require.NoError(t, consumer.handle(ctx, event))
+		assert.Equal(t, maxEventAttempts, provisioner.calls)
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
 	for _, eventType := range []string{EventTypeUserDeleted, EventTypeUserUpdated} {
 		t.Run(eventType+" outlasts a database outage", func(t *testing.T) {
 			replica, offsets := &mockReplica{err: io.ErrUnexpectedEOF}, &mockOffsetStore{}

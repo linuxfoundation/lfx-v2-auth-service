@@ -3,7 +3,7 @@
 
 # The following buckets are only for the authelia flow
 ---
-{{- if and .Values.nats.authelia_users_kv_bucket.creation (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") }}
+{{- if and .Values.nats.authelia_users_kv_bucket.creation (eq (include "lfx-v2-auth-service.repositoryType" .) "authelia") }}
 apiVersion: jetstream.nats.io/v1beta2
 kind: KeyValue
 metadata:
@@ -24,7 +24,7 @@ spec:
   compression: {{ .Values.nats.authelia_users_kv_bucket.compression }}
 {{- end }}
 ---
-{{- if and .Values.nats.authelia_email_otp_kv_bucket.creation (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") }}
+{{- if and .Values.nats.authelia_email_otp_kv_bucket.creation (eq (include "lfx-v2-auth-service.repositoryType" .) "authelia") }}
 apiVersion: jetstream.nats.io/v1beta2
 kind: KeyValue
 metadata:

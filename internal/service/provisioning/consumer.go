@@ -125,9 +125,12 @@ type Consumer struct {
 	stuckBackoff     time.Duration
 	maxRateLimitWait time.Duration
 
-	// Failure bookkeeping for the message currently being retried.
-	failedOffset string
-	failedCount  int
+	// Failure bookkeeping for the message currently being retried. The replica
+	// and provisioning count separately: with a shared count, the replica
+	// giving up on an event would restart provisioning at attempt one on every
+	// replay, and an event that fails in both would never be moved past.
+	replicaAttempts   attempts
+	provisionAttempts attempts
 
 	// Progress bookkeeping for the offset the current connection resumed
 	// from. Touched only by Run's goroutine.
@@ -561,7 +564,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 			return err
 		}
 
-		if c.exhausted(message.Offset) {
+		if c.provisionAttempts.exhausted(message.Offset) {
 			slog.ErrorContext(ctx, "giving up on an event after repeated failures, moving past it",
 				"error", err,
 				"event_id", event.ID,
@@ -569,7 +572,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 				"attempts", maxEventAttempts,
 			)
 			c.count(ctx, event, request.UserID, "abandoned")
-			c.forgetFailedEvent()
+			c.provisionAttempts.forget()
 			return c.advance(ctx, message.Offset)
 		}
 
@@ -577,7 +580,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 			"error", err,
 			"event_id", event.ID,
 			"user_id", redaction.Redact(request.UserID),
-			"attempt", c.failedCount,
+			"attempt", c.provisionAttempts.count,
 		)
 		c.count(ctx, event, request.UserID, "failed")
 		return err
@@ -587,8 +590,8 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 	// at-least-once, so a reconnect replays events that already succeeded
 	// ahead of the one that did not; clearing on any of those would hold the
 	// poison event at attempt one forever and the ceiling would never arrive.
-	if message.Offset == c.failedOffset {
-		c.forgetFailedEvent()
+	if message.Offset == c.provisionAttempts.offset {
+		c.provisionAttempts.forget()
 	}
 
 	slog.InfoContext(ctx, "completed Auth0 event",
@@ -643,20 +646,21 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 		return err
 	}
 
-	if c.exhausted(message.Offset) {
+	if c.replicaAttempts.exhausted(message.Offset) {
 		slog.ErrorContext(ctx, "giving up applying an event to the replica, moving past it",
 			"error", err,
 			"event_id", event.ID,
 			"attempts", maxEventAttempts,
 		)
-		c.forgetFailedEvent()
+		// The count is kept. Provisioning can still fail on this event and
+		// replay it, and the replica must not start blocking it again.
 		return nil
 	}
 
 	slog.ErrorContext(ctx, "applying an event to the replica failed, reconnecting to retry the event",
 		"error", err,
 		"event_id", event.ID,
-		"attempt", c.failedCount,
+		"attempt", c.replicaAttempts.count,
 	)
 	return err
 }
@@ -673,7 +677,8 @@ func (c *Consumer) restartFromReplayWindow(ctx context.Context) bool {
 		return false
 	}
 
-	c.forgetFailedEvent()
+	c.replicaAttempts.forget()
+	c.provisionAttempts.forget()
 	c.forgetBarrenOffset()
 	return true
 }
@@ -783,22 +788,27 @@ func (c *Consumer) advance(ctx context.Context, offset string) error {
 	return nil
 }
 
-// exhausted reports whether this offset has failed too many times to keep
-// blocking the stream on it.
-func (c *Consumer) exhausted(offset string) bool {
-	if c.failedOffset != offset {
-		c.failedOffset = offset
-		c.failedCount = 0
-	}
-	c.failedCount++
-	return c.failedCount >= maxEventAttempts
+// attempts counts the failures of one event, identified by its offset.
+type attempts struct {
+	offset string
+	count  int
 }
 
-// forgetFailedEvent resets the retry bookkeeping. It does not touch the stored
-// offset — clearing that is OffsetStore.Clear.
-func (c *Consumer) forgetFailedEvent() {
-	c.failedOffset = ""
-	c.failedCount = 0
+// exhausted records a failure at this offset, and reports whether it has now
+// failed too many times to keep blocking the stream on it.
+func (a *attempts) exhausted(offset string) bool {
+	if a.offset != offset {
+		a.offset = offset
+		a.count = 0
+	}
+	a.count++
+	return a.count >= maxEventAttempts
+}
+
+// forget resets the retry bookkeeping. It does not touch the stored offset —
+// clearing that is OffsetStore.Clear.
+func (a *attempts) forget() {
+	*a = attempts{}
 }
 
 // count emits the delivery trace.
