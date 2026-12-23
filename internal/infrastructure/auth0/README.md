@@ -44,7 +44,7 @@ GET /api/v2/users/{sub}
 
 **Search Lookup (Convenience):**
 ```http
-GET /api/v2/users?q=identities.user_id:{username} AND identities.connection:Username-Password-Authentication
+GET /api/v2/users?q=(username:"{username}" OR identities.user_id:"{username}") AND identities.connection:"Username-Password-Authentication"
 ```
 
 ### Important Notes

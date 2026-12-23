@@ -12,7 +12,6 @@ import (
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
-	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
 
@@ -25,7 +24,7 @@ var (
 	// criteriaEndpointMapping is a map of criteria types and their corresponding API endpoints
 	criteriaEndpointMapping = map[string]string{
 		constants.CriteriaTypeEmail:          "users-by-email?email=%s",
-		constants.CriteriaTypeUsername:       `users?q=identities.user_id:%s&search_engine=v3`,
+		constants.CriteriaTypeUsername:       `users?q=%s&search_engine=v3`,
 		constants.CriteriaTypeAlternateEmail: `users?q=identities.profileData.email:%s&search_engine=v3`,
 	}
 )
@@ -36,6 +35,10 @@ type userFilterer interface {
 	Filter(ctx context.Context, auth0User *Auth0User) (bool, error)
 }
 
+// usernameFilter finds the account that holds one exact username. The query
+// searches the root username and the database identity id, because a legacy
+// username such as one with a space is held only in the root username: Auth0
+// stores a generated hash as its identity id (#2483).
 type usernameFilter struct {
 	user *model.User
 }
@@ -45,38 +48,47 @@ func (u *usernameFilter) Endpoint(ctx context.Context) string {
 }
 
 func (u *usernameFilter) Args(ctx context.Context) []any {
-	return []any{url.QueryEscape(u.user.Username)}
+	return []any{url.QueryEscape(usernameLookupQuery(u.user.Username))}
 }
 
-func (u *usernameFilter) Filter(ctx context.Context, auth0User *Auth0User) (bool, error) {
-	for _, identity := range auth0User.Identities {
-		if identity.Connection == usernamePasswordAuthenticationFilter {
-			// if the search is by username, we need to check if the identity is the one we are looking for
-			//
-			// At this point, we know that the user is found, but the validation is to
-			// make sure the username is from the Username-Password-Authentication connection
-			userID, ok := identity.UserID.(string)
-			if !ok {
-				slog.DebugContext(ctx, "user found, but it's not the correct identity",
-					"filter", usernamePasswordAuthenticationFilter,
-					"user_id", redaction.Redact(fmt.Sprintf("%v", identity.UserID)),
-				)
-				return false, nil
-			}
+// usernameLookupQuery searches the root username and the database identity id
+// for one whole username. Both halves are quoted, because a legacy username can
+// hold a space and a bare term would end at it. buildExactUsernameQuery leaves
+// the root username bare, which is safe only for its caller: user search passes
+// it one term that never holds a space.
+func usernameLookupQuery(username string) string {
+	quoted := quoteLuceneValue(username)
+	return fmt.Sprintf(`(username:%s OR identities.user_id:%s) AND identities.connection:%q`,
+		quoted, quoted, constants.Auth0UsernamePasswordConnection)
+}
 
-			if userID != u.user.Username {
-				slog.DebugContext(ctx, "user found, but it's not the correct identity",
-					"filter", usernamePasswordAuthenticationFilter,
-					"user_id", redaction.Redact(userID),
-				)
-				// if the connection is Password-Authentication and the user is not the one we are looking for,
-				// we need to return an error
-				return false, errors.NewNotFound("user not found")
-			}
+// Filter accepts the account whose root username, or whose
+// Username-Password-Authentication identity id, equals the requested username
+// exactly, case included. The root username counts only when the primary
+// identity is the database connection: otherwise it is another connection's
+// username, not an LFID (see ReadProvisioningState). Auth0 matches the query
+// fields on any identity, so another account can be returned too; it is skipped
+// with (false, nil) so that SearchUser checks the next result.
+func (u *usernameFilter) Filter(ctx context.Context, auth0User *Auth0User) (bool, error) {
+	if u.user.Username != "" &&
+		strings.HasPrefix(auth0User.UserID, databaseUserIDPrefix) &&
+		auth0User.Username == u.user.Username {
+		return true, nil
+	}
+	for _, identity := range auth0User.Identities {
+		if identity.Connection != usernamePasswordAuthenticationFilter {
+			continue
+		}
+		userID, ok := identity.UserID.(string)
+		if ok && userID == u.user.Username {
 			u.user.Username = userID
 			return true, nil
 		}
 	}
+	slog.DebugContext(ctx, "user found, but it does not hold the requested username",
+		"filter", usernamePasswordAuthenticationFilter,
+		"username", redaction.Redact(u.user.Username),
+	)
 	return false, nil
 }
 

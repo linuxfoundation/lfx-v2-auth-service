@@ -111,7 +111,7 @@ func (u *userReaderWriter) SearchUser(ctx context.Context, user *model.User, cri
 	)
 
 	for _, userResult := range users {
-		// identities.user_id:{{username}} AND identities.connection:Username-Password-Authentication (and other connections)
+		// The search query names a field and identities.connection:Username-Password-Authentication.
 		// It doesn't work like an AND, it works like an IN clause
 		// (check if it contains the username and the connection, but they might not be in  the same identity)
 		// So it's necessary to check if the identity is the one we are looking for
