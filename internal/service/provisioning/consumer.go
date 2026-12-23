@@ -205,8 +205,8 @@ type UserRecordReader interface {
 	ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error)
 }
 
-// WithUserRecordReader sets where the full record is read when an event omits
-// fields the replica holds. Without one, an omitted field is taken as cleared.
+// WithUserRecordReader sets where the full record is read when an event may omit
+// fields the user has. Without one, an absent field is taken as cleared.
 func WithUserRecordReader(reader UserRecordReader) ConsumerOption {
 	return func(c *Consumer) { c.users = reader }
 }
@@ -698,8 +698,8 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 	return err
 }
 
-// applyChange applies one change to the replica. When the event's record omits
-// fields the stored user has, the user's full record is read from Auth0 and
+// applyChange applies one change to the replica. When the event's record may
+// omit fields the user has, the user's full record is read from Auth0 and
 // applied in its place. A user Auth0 no longer has is left as stored, because
 // the deletion is reported by its own event.
 func (c *Consumer) applyChange(ctx context.Context, event Event, change userreplica.Change) error {

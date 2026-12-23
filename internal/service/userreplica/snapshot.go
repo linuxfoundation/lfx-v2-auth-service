@@ -123,30 +123,55 @@ func identityID(id any) string {
 // derived from.
 var eventFields = []string{"username", "email", "email_verified", "user_metadata", "identities"}
 
-// omitsStored reports whether the incoming record lacks a field that identity
-// events are derived from and that the stored record holds a value for. A field
-// that is present but empty was cleared, and is not omitted.
-func omitsStored(stored, incoming json.RawMessage) (bool, error) {
+// emailFields are the profileData fields of an email identity that identity
+// events are derived from.
+var emailFields = []string{"email", "email_verified"}
+
+// omitsFields reports whether the incoming record may have left out a field
+// that identity events are derived from. For a stored user, or a stored email
+// identity, that is a field the stored record holds a value for. For one seen
+// for the first time (a nil stored record) nothing tells an omitted field from
+// one the user does not have, so any absent field counts. A field that is
+// present but empty was cleared, and is not omitted.
+func omitsFields(stored, incoming json.RawMessage) (bool, error) {
 	var old, updated map[string]any
-	if err := decodeNumbers(stored, &old); err != nil {
-		return false, fmt.Errorf("decode stored user record: %w", err)
-	}
 	if err := decodeNumbers(incoming, &updated); err != nil {
 		return false, fmt.Errorf("decode user record: %w", err)
 	}
-	if omits(old, updated, eventFields...) {
-		return true, nil
+	if len(stored) == 0 {
+		if lacks(updated, eventFields...) {
+			return true, nil
+		}
+	} else {
+		if err := decodeNumbers(stored, &old); err != nil {
+			return false, fmt.Errorf("decode stored user record: %w", err)
+		}
+		if omits(old, updated, eventFields...) {
+			return true, nil
+		}
 	}
 
 	// Only email identities have a profile that events are derived from. One
-	// that is missing from the incoming list was unlinked.
+	// that is missing from the incoming list was unlinked. One stored without a
+	// profile has none in Auth0 either, and is not read again on every event.
 	profiles := emailProfiles(old)
 	for id, profile := range emailProfiles(updated) {
-		if omits(profiles[id], profile, "email", "email_verified") {
+		known, ok := profiles[id]
+		if !ok && lacks(profile, emailFields...) || omits(known, profile, emailFields...) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// lacks reports whether the record has no entry for one of the keys.
+func lacks(record map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := record[key]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // omits reports whether updated lacks one of the keys that old holds a value for.

@@ -403,6 +403,28 @@ func TestPartialRecord(t *testing.T) {
 	}
 }
 
+// A stream record that lacks a field is not stored as a user's baseline, and the
+// same record read from Auth0 is.
+func TestPartialFirstSeenRecord(t *testing.T) {
+	a, db := testDB(t)
+	record := json.RawMessage(`{"user_id":"auth0|f","username":"f","email":"f@x.com","email_verified":true,
+		"updated_at":"2026-01-01T00:00:00Z","identities":[]}`)
+
+	err := a.Apply(context.Background(), Change{Kind: KindUpsert, Record: record, MayOmitFields: true})
+	if !errors.Is(err, ErrPartialRecord) {
+		t.Fatalf("got %v, want ErrPartialRecord", err)
+	}
+	if _, err := sqlcgen.New(db).GetUser(context.Background(), "auth0|f"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("a partial record was stored: %v", err)
+	}
+
+	upsert(t, a, string(record))
+	want := []string{SubjectPrefix + eventEmailAdded, SubjectPrefix + eventPrimaryEmailChanged}
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 // An account whose subject has no auth0| prefix publishes its deletion and its
 // merge when the applier accepts any base account.
 func TestDeleteAnyBaseAccount(t *testing.T) {

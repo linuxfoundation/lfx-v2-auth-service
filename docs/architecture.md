@@ -130,7 +130,9 @@ sequenceDiagram
   not say how a cleared field looks. When an event omits a field that identity
   events are derived from and the stored row holds, the consumer reads the full
   user from the Management API and compares that instead, so a field that was
-  only left out is not reported as removed.
+  only left out is not reported as removed. For a user or an email identity
+  seen for the first time there is nothing to compare with, so any such field
+  that is absent causes the read.
 - **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
   deletion time are kept, all personal data is cleared, later events for that
   `sub` are ignored, and the tombstone is purged after 60 days. Auth0 does not

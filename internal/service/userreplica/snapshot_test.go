@@ -136,7 +136,7 @@ func TestPrimaryEmailVerifiedByIdentity(t *testing.T) {
 	}
 }
 
-func TestOmitsStored(t *testing.T) {
+func TestOmitsFields(t *testing.T) {
 	alt := func(profile string) string {
 		return `"identities":[{"connection":"email","provider":"email","user_id":"e1"` + profile + `}]`
 	}
@@ -162,11 +162,19 @@ func TestOmitsStored(t *testing.T) {
 		{"cleared fields", stored, `{"user_id":"auth0|1","username":"","email":null,"email_verified":false,"user_metadata":{},"identities":[]}`, false},
 		{"metadata key removed", stored, `{` + root + `,"user_metadata":{},` + alt(verified) + `}`, false},
 		{"unlinked email identity", stored, `{` + root + `,"user_metadata":{"job_title":"a"},"identities":[]}`, false},
-		{"new email identity without profileData", `{` + root + `}`, `{` + root + `,` + alt("") + `}`, false},
+		{"new email identity", `{` + root + `}`, `{` + root + `,` + alt(verified) + `}`, false},
+		{"new email identity without profileData", `{` + root + `}`, `{` + root + `,` + alt("") + `}`, true},
+		{"new email identity without email_verified", `{` + root + `}`, `{` + root + `,` + alt(`,"profileData":{"email":"b@x.com"}`) + `}`, true},
+		{"email identity stored without profileData", `{` + root + `,` + alt("") + `}`, `{` + root + `,` + alt("") + `}`, false},
+		{"first seen, complete", "", `{` + root + metadata + alt(verified) + `}`, false},
+		{"first seen, empty fields", "", `{"user_id":"auth0|1","username":"","email":"","email_verified":false,"user_metadata":{},"identities":[]}`, false},
+		{"first seen without username", "", `{"user_id":"auth0|1","email":"a@x.com","email_verified":true` + metadata + alt(verified) + `}`, true},
+		{"first seen without user_metadata", "", `{` + root + `,` + alt(verified) + `}`, true},
+		{"first seen without profileData", "", `{` + root + metadata + alt("") + `}`, true},
 		{"nothing stored to omit", `{"user_id":"auth0|1","user_metadata":{},"email_verified":false}`, `{"user_id":"auth0|1"}`, false},
 	}
 	for _, tt := range tests {
-		got, err := omitsStored(json.RawMessage(tt.stored), json.RawMessage(tt.incoming))
+		got, err := omitsFields(json.RawMessage(tt.stored), json.RawMessage(tt.incoming))
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}

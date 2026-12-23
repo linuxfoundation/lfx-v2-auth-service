@@ -97,10 +97,10 @@ type Change struct {
 }
 
 // ErrPartialRecord reports that a change marked MayOmitFields lacks a field the
-// stored user has. Nothing was applied: whether the field was cleared or only
-// left out cannot be told from the record, so the caller applies the user's
-// full record instead.
-var ErrPartialRecord = errors.New("user record omits fields the stored user has")
+// user may still have. Nothing was applied: whether the user has the field or
+// it was only left out cannot be told from the record, so the caller applies
+// the user's full record instead.
+var ErrPartialRecord = errors.New("user record may omit fields the user has")
 
 // DB runs queries and begins transactions; a pgxpool.Pool satisfies it.
 type DB interface {
@@ -204,6 +204,16 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 		return nil
 	}
 
+	if change.MayOmitFields {
+		partial, err := omitsFields(stored.UserData, change.Record)
+		if err != nil {
+			return err
+		}
+		if partial {
+			return ErrPartialRecord
+		}
+	}
+
 	record, err := sanitize(change.Record)
 	if err != nil {
 		return errs.NewValidation("user record is not valid")
@@ -214,15 +224,6 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 		known, parseErr := a.parseStored(stored.UserData)
 		if parseErr != nil {
 			return fmt.Errorf("read stored user record: %w", parseErr)
-		}
-		if change.MayOmitFields {
-			partial, omitErr := omitsStored(stored.UserData, change.Record)
-			if omitErr != nil {
-				return omitErr
-			}
-			if partial {
-				return ErrPartialRecord
-			}
 		}
 		// Nothing was announced for a user stored without an LFID, so all of
 		// its state is new to consumers.

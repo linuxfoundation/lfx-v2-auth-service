@@ -383,7 +383,7 @@ func startEventsConsumer(ctx context.Context, replica *userReplica) {
 		announcer = newEmailVerifiedAnnouncer(ctx, managementConfig)
 	}
 
-	// The replica reads the full user when an event omits fields it holds.
+	// The replica needs the full user when an event may omit fields.
 	// Retries stay off and the call is bounded for the same reason as
 	// provisioning's: one event is handled at a time while holding the lease.
 	var users *auth0.UserRecordReader
