@@ -31,10 +31,11 @@ func (m *mockReplica) Apply(_ context.Context, change userreplica.Change) error 
 }
 
 // partialReplica rejects a record that may omit fields, as the applier does when
-// the stored user has more.
+// the stored user has more. A set reason is returned instead of ErrPartialRecord.
 type partialReplica struct {
 	mockReplica
 	deadlines int
+	reason    error
 }
 
 func (p *partialReplica) Apply(ctx context.Context, change userreplica.Change) error {
@@ -43,6 +44,9 @@ func (p *partialReplica) Apply(ctx context.Context, change userreplica.Change) e
 	}
 	_ = p.mockReplica.Apply(ctx, change)
 	if change.MayOmitFields {
+		if p.reason != nil {
+			return p.reason
+		}
 		return userreplica.ErrPartialRecord
 	}
 	return p.err
@@ -190,6 +194,16 @@ func TestConsumerReplica(t *testing.T) {
 		assert.Equal(t, []string{"auth0|1"}, users.read)
 		assert.Equal(t, 2, replica.deadlines, "both writes must be bounded")
 		assert.Equal(t, []string{"o1"}, offsets.saves)
+	})
+
+	t.Run("an event that cannot be ordered is replaced by the full user", func(t *testing.T) {
+		replica, users := &partialReplica{reason: userreplica.ErrAmbiguousOrder}, &mockUserRecords{record: full}
+		consumer := newReplicaConsumer(t, replica, &mockOffsetStore{}, WithUserRecordReader(users))
+
+		require.NoError(t, consumer.handle(ctx, replicaEvent(EventTypeUserUpdated, record)))
+		assert.Equal(t, []string{"auth0|1"}, users.read)
+		require.Len(t, replica.changes, 2)
+		assert.JSONEq(t, full, string(replica.changes[1].Record))
 	})
 
 	t.Run("a complete event reads nothing from Auth0", func(t *testing.T) {

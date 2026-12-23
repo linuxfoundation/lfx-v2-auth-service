@@ -109,6 +109,12 @@ func diff(old, updated snapshot) []pendingEvent {
 	return events
 }
 
+// sameState reports whether two records of one user differ in nothing that is
+// announced.
+func sameState(a, b snapshot) bool {
+	return a.Username == b.Username && len(diff(a, b)) == 0
+}
+
 func identityEvent(name string, item identity) pendingEvent {
 	return pendingEvent{Name: name, Data: map[string]any{
 		"provider":    item.Provider,

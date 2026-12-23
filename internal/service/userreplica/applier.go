@@ -93,6 +93,9 @@ type Change struct {
 	// MayOmitFields marks a record that can lack fields the user still has.
 	// Auth0 does not put every field on every event. In a record read from the
 	// identity provider, a missing field is one the user does not have.
+	//
+	// Such a record also comes with no order of its own: when it has the same
+	// updated_at as the stored user but a different state, either can be newer.
 	MayOmitFields bool
 }
 
@@ -101,6 +104,12 @@ type Change struct {
 // it was only left out cannot be told from the record, so the caller applies
 // the user's full record instead.
 var ErrPartialRecord = errors.New("user record may omit fields the user has")
+
+// ErrAmbiguousOrder reports that a change marked MayOmitFields has the same
+// updated_at as the stored user but a different state. Nothing was applied:
+// applying the older of the two would undo the newer one and publish the
+// reverse of its events, so the caller applies the user's full record instead.
+var ErrAmbiguousOrder = errors.New("user record differs from a stored user with the same updated_at")
 
 // DB runs queries and begins transactions; a pgxpool.Pool satisfies it.
 type DB interface {
@@ -224,6 +233,9 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 		known, parseErr := a.parseStored(stored.UserData)
 		if parseErr != nil {
 			return fmt.Errorf("read stored user record: %w", parseErr)
+		}
+		if change.MayOmitFields && updatedAt.Equal(stored.UpdatedAt.Time) && !sameState(known, incoming) {
+			return ErrAmbiguousOrder
 		}
 		// Nothing was announced for a user stored without an LFID, so all of
 		// its state is new to consumers.

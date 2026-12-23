@@ -425,6 +425,44 @@ func TestPartialFirstSeenRecord(t *testing.T) {
 	}
 }
 
+// A stream record that has the stored user's updated_at but another state is not
+// applied, because it can be the older of the two. The full record settles it.
+func TestSameTimeRecords(t *testing.T) {
+	a, db := testDB(t)
+	record := func(identities string) json.RawMessage {
+		return json.RawMessage(`{"user_id":"auth0|t","username":"t","email":"t@x.com","email_verified":true,
+			"updated_at":"2026-01-01T00:00:00.123Z","user_metadata":{},"identities":[` + identities + `]}`)
+	}
+	apply := func(record json.RawMessage) error {
+		return a.Apply(context.Background(), Change{Kind: KindUpsert, Record: record, MayOmitFields: true})
+	}
+	first, second := record(""), record(`{"connection":"github","provider":"github","user_id":7}`)
+
+	if err := apply(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(second); !errors.Is(err, ErrAmbiguousOrder) {
+		t.Fatalf("second record: got %v, want ErrAmbiguousOrder", err)
+	}
+	upsert(t, a, string(second))
+	want := []string{
+		SubjectPrefix + eventEmailAdded,
+		SubjectPrefix + eventPrimaryEmailChanged,
+		SubjectPrefix + eventIdentityLinked,
+	}
+
+	if err := apply(first); !errors.Is(err, ErrAmbiguousOrder) {
+		t.Fatalf("replayed first record: got %v, want ErrAmbiguousOrder", err)
+	}
+	upsert(t, a, string(second))
+	if err := apply(second); err != nil {
+		t.Fatalf("replayed second record: %v", err)
+	}
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 // An account whose subject has no auth0| prefix publishes its deletion and its
 // merge when the applier accepts any base account.
 func TestDeleteAnyBaseAccount(t *testing.T) {
@@ -549,5 +587,103 @@ func TestRelayPublishesInOrderAndRetries(t *testing.T) {
 	}
 	if _, err := relay.drain(context.Background()); err != nil || len(pub.subjects) != len(want) {
 		t.Error("sent rows must not be published again")
+	}
+}
+
+// stallingPublisher acknowledges a number of events, then answers no more
+// before the context ends.
+type stallingPublisher struct {
+	recordingPublisher
+	acknowledge int
+}
+
+func (p *stallingPublisher) PublishJetStream(ctx context.Context, subject, msgID string, data []byte) error {
+	if len(p.ids) == p.acknowledge {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return p.recordingPublisher.PublishJetStream(ctx, subject, msgID, data)
+}
+
+// Events acknowledged before the stream stalls are marked sent, and the next
+// pass publishes the rest.
+func TestRelayCommitsBeforeAStalledPublish(t *testing.T) {
+	a, db := testDB(t)
+	upsert(t, a, account("auth0|1", "one"))
+	want := outboxSubjects(t, db)
+
+	stalled := &stallingPublisher{acknowledge: 1}
+	relay := NewRelay(db, stalled)
+	relay.publishTimeout = 100 * time.Millisecond
+	if sent, err := relay.drain(context.Background()); sent != 1 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %d sent and %v, want 1 and a timeout", sent, err)
+	}
+
+	pub := &recordingPublisher{}
+	if _, err := NewRelay(db, pub).drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pub.subjects, want[1:]) {
+		t.Errorf("published %v, want %v", pub.subjects, want[1:])
+	}
+}
+
+// A pass that stalls on the database ends at its timeout and gives up the relay
+// lock, so another relay can publish.
+func TestRelayPassTimesOut(t *testing.T) {
+	a, db := testDB(t)
+	ctx := context.Background()
+	upsert(t, a, account("auth0|1", "one"))
+	want := outboxSubjects(t, db)
+
+	blocker, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, "LOCK TABLE identity_event_outbox IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+
+	relay := NewRelay(db, &recordingPublisher{})
+	relay.passTimeout = 200 * time.Millisecond
+	if _, err := relay.drain(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain: got %v, want a timeout", err)
+	}
+	if err := relay.maintain(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("maintain: got %v, want a timeout", err)
+	}
+
+	// The table is still locked, so only the relay lock is checked here. The
+	// server drops it when it notices the closed connection.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locked, err := sqlcgen.New(tx).TryLockOutboxRelay(ctx)
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if locked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a pass that timed out kept the relay lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pub := &recordingPublisher{}
+	if _, err := NewRelay(db, pub).drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pub.subjects, want) {
+		t.Errorf("published %v, want %v", pub.subjects, want)
 	}
 }

@@ -125,7 +125,10 @@ sequenceDiagram
   with an empty user, so a new account's verified emails produce
   `email_added`. Only the backfill's first insert of a user is silent.
 - **Ordering.** Auth0 does not guarantee event order. Events older than the
-  stored row are ignored.
+  stored row are ignored. When an event has the same `updated_at` as the stored
+  row but would change what is announced, either can be the newer one, so the
+  consumer reads the full user from the Management API and compares that
+  instead.
 - **Partial events.** Auth0 does not put every field on every event, and does
   not say how a cleared field looks. When an event omits a field that identity
   events are derived from and the stored row holds, the consumer reads the full
@@ -152,7 +155,9 @@ sequenceDiagram
   that was not stored, or lost for one that was. Rows for one Auth0 event are
   written in the order the identity contract requires (for example
   `primary_email_changed` before the old address's `email_removed`), and the
-  relay publishes each user's rows in the order they were written.
+  relay publishes each user's rows in the order they were written. Each relay
+  pass has 30 seconds, so a stalled database connection cannot hold the relay
+  lock and stop the other pods from publishing.
 - **Local development.** Authelia has no event stream, so the replica is
   populated from the auth service's own requests.
 

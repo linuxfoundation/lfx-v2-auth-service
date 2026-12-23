@@ -20,6 +20,14 @@ const (
 	defaultRelayInterval = time.Second
 	maintenanceInterval  = time.Hour
 
+	// relayPassTimeout limits one pass over the outbox, and one maintenance
+	// pass. A pass that stalls on the database would otherwise hold the relay
+	// lock and keep every pod from publishing.
+	relayPassTimeout = 30 * time.Second
+	// relayPublishTimeout is the part of a pass in which events are published.
+	// The rest is left to commit the ones that were acknowledged.
+	relayPublishTimeout = 20 * time.Second
+
 	// publishedRetention is how long a sent outbox row is kept after it was
 	// published. It matches the stream's retention, so a row outlives the
 	// window in which a re-publish could still matter.
@@ -46,6 +54,9 @@ type Relay struct {
 	batch     int32
 	interval  time.Duration
 	now       func() time.Time
+
+	passTimeout    time.Duration
+	publishTimeout time.Duration
 }
 
 // NewRelay creates a Relay.
@@ -56,6 +67,9 @@ func NewRelay(db DB, publisher Publisher) *Relay {
 		batch:     defaultRelayBatch,
 		interval:  defaultRelayInterval,
 		now:       time.Now,
+
+		passTimeout:    relayPassTimeout,
+		publishTimeout: relayPublishTimeout,
 	}
 }
 
@@ -89,7 +103,14 @@ func (r *Relay) Run(ctx context.Context) {
 	}
 }
 
+// drain publishes one batch. When the pass runs out of time, the rollback fails
+// and pgx closes the connection, which releases the relay lock.
 func (r *Relay) drain(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.passTimeout)
+	defer cancel()
+	publishCtx, cancelPublish := context.WithTimeout(ctx, r.publishTimeout)
+	defer cancelPublish()
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin relay transaction: %w", err)
@@ -114,7 +135,7 @@ func (r *Relay) drain(ctx context.Context) (int, error) {
 	var publishErr error
 	for _, row := range rows {
 		id := uuid.UUID(row.ID.Bytes).String()
-		if publishErr = r.publisher.PublishJetStream(ctx, row.Subject, id, row.Payload); publishErr != nil {
+		if publishErr = r.publisher.PublishJetStream(publishCtx, row.Subject, id, row.Payload); publishErr != nil {
 			publishErr = fmt.Errorf("publish identity event %s: %w", id, publishErr)
 			break
 		}
@@ -132,6 +153,9 @@ func (r *Relay) drain(ctx context.Context) (int, error) {
 }
 
 func (r *Relay) maintain(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, r.passTimeout)
+	defer cancel()
+
 	queries := sqlcgen.New(r.db)
 
 	purged, err := queries.PurgeTombstones(ctx, pgtype.Timestamptz{Time: r.now().Add(-TombstoneRetention), Valid: true})

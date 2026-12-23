@@ -206,7 +206,8 @@ type UserRecordReader interface {
 }
 
 // WithUserRecordReader sets where the full record is read when an event may omit
-// fields the user has. Without one, an absent field is taken as cleared.
+// fields the user has, or cannot be ordered against the stored user. Without
+// one, an absent field is taken as cleared, and the event is taken as newer.
 func WithUserRecordReader(reader UserRecordReader) ConsumerOption {
 	return func(c *Consumer) { c.users = reader }
 }
@@ -699,14 +700,16 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 }
 
 // applyChange applies one change to the replica. When the event's record may
-// omit fields the user has, the user's full record is read from Auth0 and
-// applied in its place. A user Auth0 no longer has is left as stored, because
-// the deletion is reported by its own event.
+// omit fields the user has, or has the same updated_at as a different stored
+// state, the user's full record is read from Auth0 and applied in its place. A
+// user Auth0 no longer has is left as stored, because the deletion is reported
+// by its own event.
 func (c *Consumer) applyChange(ctx context.Context, event Event, change userreplica.Change) error {
 	err := c.applyWithTimeout(ctx, change)
-	if !errors.Is(err, userreplica.ErrPartialRecord) {
+	if !errors.Is(err, userreplica.ErrPartialRecord) && !errors.Is(err, userreplica.ErrAmbiguousOrder) {
 		return err
 	}
+	reason := err
 
 	var user struct {
 		UserID string `json:"user_id"`
@@ -717,7 +720,8 @@ func (c *Consumer) applyChange(ctx context.Context, event Event, change userrepl
 	full, err := c.users.ReadUserRecord(ctx, user.UserID)
 	var notFound errs.NotFound
 	if errors.As(err, &notFound) {
-		slog.InfoContext(ctx, "skipping a partial Auth0 event for a user that no longer exists",
+		slog.InfoContext(ctx, "skipping an Auth0 event that needs the full user, because the user no longer exists",
+			"reason", reason,
 			"event_id", event.ID,
 			"user_id", redaction.Redact(user.UserID),
 		)
@@ -727,7 +731,8 @@ func (c *Consumer) applyChange(ctx context.Context, event Event, change userrepl
 		return err
 	}
 
-	slog.DebugContext(ctx, "applying the full user in place of a partial Auth0 event",
+	slog.DebugContext(ctx, "applying the full user in place of an Auth0 event",
+		"reason", reason,
 		"event_id", event.ID,
 		"user_id", redaction.Redact(user.UserID),
 	)
