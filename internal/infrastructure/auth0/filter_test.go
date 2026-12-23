@@ -166,6 +166,7 @@ func Test_usernameFilter_Filter(t *testing.T) {
 			name: "matches on the root username when the identity id is a generated hash",
 			user: &model.User{Username: "john doe"},
 			auth0User: &Auth0User{
+				UserID:   "auth0|3hRb9Xq",
 				Username: "john doe",
 				Identities: []Auth0Identity{
 					{
@@ -175,6 +176,26 @@ func Test_usernameFilter_Filter(t *testing.T) {
 				},
 			},
 			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name: "no match when the root username belongs to a social primary login",
+			user: &model.User{Username: "alice"},
+			auth0User: &Auth0User{
+				UserID:   "github|1",
+				Username: "alice",
+				Identities: []Auth0Identity{
+					{
+						Connection: "github",
+						UserID:     "1",
+					},
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     "bob",
+					},
+				},
+			},
+			wantMatch: false,
 			wantErr:   false,
 		},
 		{

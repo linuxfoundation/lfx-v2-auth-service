@@ -64,11 +64,15 @@ func usernameLookupQuery(username string) string {
 
 // Filter accepts the account whose root username, or whose
 // Username-Password-Authentication identity id, equals the requested username
-// exactly, case included. Auth0 matches the query fields on any identity, so
-// another account can be returned too; it is skipped with (false, nil) so that
-// SearchUser checks the next result.
+// exactly, case included. The root username counts only when the primary
+// identity is the database connection: otherwise it is another connection's
+// username, not an LFID (see ReadProvisioningState). Auth0 matches the query
+// fields on any identity, so another account can be returned too; it is skipped
+// with (false, nil) so that SearchUser checks the next result.
 func (u *usernameFilter) Filter(ctx context.Context, auth0User *Auth0User) (bool, error) {
-	if u.user.Username != "" && auth0User.Username == u.user.Username {
+	if u.user.Username != "" &&
+		strings.HasPrefix(auth0User.UserID, databaseUserIDPrefix) &&
+		auth0User.Username == u.user.Username {
 		return true, nil
 	}
 	for _, identity := range auth0User.Identities {

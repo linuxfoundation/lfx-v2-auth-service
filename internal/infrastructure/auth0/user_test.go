@@ -2932,6 +2932,10 @@ func TestUserReaderWriter_SearchUser_Username_ExactAccount(t *testing.T) {
 		`"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"auth0|3hRb9Xq"}]}`
 	other := `{"user_id":"auth0|johndoe","username":"johndoe",` +
 		`"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"johndoe"}]}`
+	// The root username is the GitHub login's; the LFID of this account is "bob".
+	social := `{"user_id":"github|1","username":"john doe",` +
+		`"identities":[{"connection":"github","provider":"github","user_id":"1"},` +
+		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"bob"}]}`
 
 	tests := []struct {
 		name       string
@@ -2940,6 +2944,8 @@ func TestUserReaderWriter_SearchUser_Username_ExactAccount(t *testing.T) {
 	}{
 		{name: "spaced root username with a generated identity id resolves", results: "[" + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
 		{name: "requested account listed after another account is returned", results: "[" + other + "," + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
+		{name: "social-primary account with the same root username listed first is skipped", results: "[" + social + "," + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
+		{name: "social-primary account with the same root username alone is not returned", results: "[" + social + "]"},
 		{name: "no result matches exactly", results: "[" + other + "]"},
 	}
 
