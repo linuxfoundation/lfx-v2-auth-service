@@ -67,7 +67,7 @@ func Test_usernameFilter_Endpoint(t *testing.T) {
 	expectedEndpoint := criteriaEndpointMapping[constants.CriteriaTypeUsername]
 
 	assert.Equal(t, expectedEndpoint, endpoint)
-	assert.Contains(t, endpoint, "users?q=identities.user_id:")
+	assert.Equal(t, "users?q=%s&search_engine=v3", endpoint)
 }
 
 func Test_usernameFilter_Args(t *testing.T) {
@@ -79,19 +79,19 @@ func Test_usernameFilter_Args(t *testing.T) {
 		want     string
 	}{
 		{
-			name:     "returns escaped username",
+			name:     "returns the escaped exact username query",
 			username: "testuser",
-			want:     "testuser",
+			want:     url.QueryEscape(`(username:"testuser" OR identities.user_id:"testuser") AND identities.connection:"Username-Password-Authentication"`),
 		},
 		{
 			name:     "escapes special characters",
 			username: "test@user+name",
-			want:     url.QueryEscape("test@user+name"),
+			want:     url.QueryEscape(`(username:"test@user+name" OR identities.user_id:"test@user+name") AND identities.connection:"Username-Password-Authentication"`),
 		},
 		{
-			name:     "escapes spaces",
+			name:     "keeps a space inside the quoted identity id",
 			username: "test user",
-			want:     "test+user",
+			want:     url.QueryEscape(`(username:"test user" OR identities.user_id:"test user") AND identities.connection:"Username-Password-Authentication"`),
 		},
 	}
 
@@ -133,9 +133,25 @@ func Test_usernameFilter_Filter(t *testing.T) {
 			wantErr:   false,
 		},
 		{
-			name: "returns error when username doesn't match",
+			name: "no match when the requested username and the root username are both empty",
+			user: &model.User{Username: ""},
+			auth0User: &Auth0User{
+				Username: "",
+				Identities: []Auth0Identity{
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     "someone",
+					},
+				},
+			},
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name: "no match and no error when username doesn't match",
 			user: &model.User{Username: "testuser"},
 			auth0User: &Auth0User{
+				Username: "differentuser",
 				Identities: []Auth0Identity{
 					{
 						Connection: usernamePasswordAuthenticationFilter,
@@ -143,9 +159,52 @@ func Test_usernameFilter_Filter(t *testing.T) {
 					},
 				},
 			},
-			wantMatch:   false,
-			wantErr:     true,
-			errContains: "user not found",
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name: "matches on the root username when the identity id is a generated hash",
+			user: &model.User{Username: "john doe"},
+			auth0User: &Auth0User{
+				Username: "john doe",
+				Identities: []Auth0Identity{
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     "auth0|3hRb9Xq",
+					},
+				},
+			},
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name: "no match when only the case of the root username differs",
+			user: &model.User{Username: "testuser"},
+			auth0User: &Auth0User{
+				Username: "TestUser",
+				Identities: []Auth0Identity{
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     "TestUser",
+					},
+				},
+			},
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name: "no match when only the case of the identity id differs",
+			user: &model.User{Username: "testuser"},
+			auth0User: &Auth0User{
+				Identities: []Auth0Identity{
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     "TESTUSER",
+					},
+				},
+			},
+			wantMatch: false,
+			wantErr:   false,
 		},
 		{
 			name: "no match when connection type is different",
@@ -169,6 +228,20 @@ func Test_usernameFilter_Filter(t *testing.T) {
 					{
 						Connection: usernamePasswordAuthenticationFilter,
 						UserID:     12345, // not a string
+					},
+				},
+			},
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name: "no match when a non-string identity id has the requested value",
+			user: &model.User{Username: "12345"},
+			auth0User: &Auth0User{
+				Identities: []Auth0Identity{
+					{
+						Connection: usernamePasswordAuthenticationFilter,
+						UserID:     float64(12345), // a JSON number decodes as float64
 					},
 				},
 			},
@@ -862,7 +935,7 @@ func Test_criteriaEndpointMapping(t *testing.T) {
 
 	t.Run("username endpoint has correct format", func(t *testing.T) {
 		endpoint := criteriaEndpointMapping[constants.CriteriaTypeUsername]
-		assert.Contains(t, endpoint, "users?q=identities.user_id:")
+		assert.Contains(t, endpoint, "users?q=%s")
 		assert.Contains(t, endpoint, "search_engine=v3")
 	})
 
