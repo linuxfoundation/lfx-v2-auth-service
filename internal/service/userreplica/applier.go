@@ -97,6 +97,11 @@ type Change struct {
 	// Such a record also comes with no order of its own: when it has the same
 	// updated_at as the stored user but a different state, either can be newer.
 	MayOmitFields bool
+	// KeepSameTime leaves the stored user alone when the record has the same
+	// updated_at but a different state. The backfill sets it: a page of users
+	// can be read before a live event is stored and applied after it. If the
+	// backfilled state is the newer one, its own event still brings it.
+	KeepSameTime bool
 }
 
 // ErrPartialRecord reports that a change marked MayOmitFields lacks a field the
@@ -234,8 +239,14 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 		if parseErr != nil {
 			return fmt.Errorf("read stored user record: %w", parseErr)
 		}
-		if change.MayOmitFields && updatedAt.Equal(stored.UpdatedAt.Time) && !sameState(known, incoming) {
-			return ErrAmbiguousOrder
+		if updatedAt.Equal(stored.UpdatedAt.Time) && !sameState(known, incoming) {
+			switch {
+			case change.MayOmitFields:
+				return ErrAmbiguousOrder
+			case change.KeepSameTime:
+				slog.DebugContext(ctx, "keeping the stored user over a different one with the same updated_at")
+				return nil
+			}
 		}
 		// Nothing was announced for a user stored without an LFID, so all of
 		// its state is new to consumers.

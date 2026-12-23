@@ -43,7 +43,7 @@ func TestBackfillAppliesSilently(t *testing.T) {
 		t.Fatalf("got %+v %v", got, err)
 	}
 	for _, change := range a.changes {
-		if !change.Silent || change.Kind != userreplica.KindUpsert {
+		if !change.Silent || !change.KeepSameTime || change.Kind != userreplica.KindUpsert {
 			t.Errorf("unexpected change %+v", change)
 		}
 	}

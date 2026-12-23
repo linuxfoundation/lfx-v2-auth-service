@@ -54,7 +54,7 @@ func backfill(ctx context.Context, walk func(context.Context, func(json.RawMessa
 		if dryRun {
 			return
 		}
-		change := userreplica.Change{Kind: userreplica.KindUpsert, Record: raw, Silent: silent}
+		change := userreplica.Change{Kind: userreplica.KindUpsert, Record: raw, Silent: silent, KeepSameTime: true}
 		if err := a.Apply(ctx, change); err != nil {
 			t.Failed++
 			slog.WarnContext(ctx, "could not apply a user to the replica", "error", err)

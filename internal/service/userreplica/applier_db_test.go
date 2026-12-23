@@ -463,6 +463,42 @@ func TestSameTimeRecords(t *testing.T) {
 	}
 }
 
+// A backfilled user does not replace a different stored user with the same
+// updated_at, and does replace an older one.
+func TestBackfillKeepsSameTimeUser(t *testing.T) {
+	a, db := testDB(t)
+	record := func(updated, identities string) string {
+		return `{"user_id":"auth0|b","username":"b","email":"b@x.com","email_verified":true,
+			"updated_at":"` + updated + `","identities":[` + identities + `]}`
+	}
+	backfill := func(record string) {
+		t.Helper()
+		change := Change{Kind: KindUpsert, Record: json.RawMessage(record), Silent: true, KeepSameTime: true}
+		if err := a.Apply(context.Background(), change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const linked = `{"connection":"github","provider":"github","user_id":7}`
+	upsert(t, a, record("2026-01-01T00:00:00Z", linked))
+	want := outboxSubjects(t, db)
+
+	backfill(record("2026-01-01T00:00:00Z", ""))
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("a same-time backfill published %v", got[len(want):])
+	}
+	// The link is still stored, so the same event again changes nothing.
+	upsert(t, a, record("2026-01-01T00:00:00Z", linked))
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("a same-time backfill replaced the stored user: %v", got[len(want):])
+	}
+
+	backfill(record("2026-01-02T00:00:00Z", ""))
+	want = append(want, SubjectPrefix+eventIdentityUnlinked)
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 // An account whose subject has no auth0| prefix publishes its deletion and its
 // merge when the applier accepts any base account.
 func TestDeleteAnyBaseAccount(t *testing.T) {
