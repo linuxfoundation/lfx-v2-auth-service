@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -27,13 +28,16 @@ import (
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/provisioning"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
 )
 
 var (
-	// expose the NATS client for direct access in subscriptions
-	natsClient *nats.NATSClient
+	// natsClient is the NATS client, nil until natsInit has connected. It is
+	// atomic because the health server is already answering readiness checks
+	// while startup sets it.
+	natsClient atomic.Pointer[nats.NATSClient]
 
 	natsDoOnce sync.Once
 )
@@ -84,7 +88,7 @@ func natsInit(ctx context.Context) {
 		if errNewClient != nil {
 			log.Fatalf("failed to create NATS client: %v", errNewClient)
 		}
-		natsClient = client
+		natsClient.Store(client)
 	})
 }
 
@@ -174,7 +178,7 @@ func newUserReaderWriter(ctx context.Context) port.UserReaderWriter {
 		}
 
 		// Create Authelia user repository with NATS client for storage
-		userWriter, err := authelia.NewUserReaderWriter(ctx, config, natsClient)
+		userWriter, err := authelia.NewUserReaderWriter(ctx, config, getNATSClient())
 		if err != nil {
 			log.Fatalf("failed to create Authelia user repository: %v", err)
 		}
@@ -212,8 +216,9 @@ func newProvisioningOrchestrator(ctx context.Context) provisioning.Orchestrator 
 		return nil
 	}
 
-	auth0Config, ok := newProvisioningAuth0Config(ctx)
-	if !ok {
+	auth0Config, err := newProvisioningAuth0Config(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to configure Auth0 for CDP provisioning, provisioning will not run", "error", err)
 		return nil
 	}
 
@@ -251,17 +256,17 @@ func newProvisioningOrchestrator(ctx context.Context) provisioning.Orchestrator 
 }
 
 // newProvisioningAuth0Config resolves the Auth0 tenant and mints the
-// Management API token manager the provisioning paths share.
+// Management API token manager the events consumer and CDP provisioning share.
+// The caller logs the error, because only it knows which of them stops.
 //
 // The Management API and the CDP public API are different audiences, so each
 // gets its own token manager and its own cache.
-func newProvisioningAuth0Config(ctx context.Context) (auth0.Config, bool) {
+func newProvisioningAuth0Config(ctx context.Context) (auth0.Config, error) {
 	auth0Tenant := os.Getenv(constants.Auth0TenantEnvKey)
 	auth0Domain := os.Getenv(constants.Auth0DomainEnvKey)
 	if auth0Domain == "" {
 		if auth0Tenant == "" {
-			slog.ErrorContext(ctx, "CDP provisioning needs an Auth0 tenant or domain, disabling it")
-			return auth0.Config{}, false
+			return auth0.Config{}, errors.New("an Auth0 tenant or domain is required")
 		}
 		auth0Domain = fmt.Sprintf("%s.auth0.com", auth0Tenant)
 	}
@@ -273,12 +278,11 @@ func newProvisioningAuth0Config(ctx context.Context) (auth0.Config, bool) {
 
 	tokenManager, err := auth0.NewM2MTokenManager(ctx, config)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to create Auth0 M2M token manager for provisioning", "error", err)
-		return auth0.Config{}, false
+		return auth0.Config{}, fmt.Errorf("create the Auth0 M2M token manager: %w", err)
 	}
 	config.M2MTokenManager = tokenManager
 
-	return config, true
+	return config, nil
 }
 
 // newEmailVerifiedAnnouncer wires the user_email_verified publisher. It returns
@@ -304,30 +308,53 @@ func newEmailVerifiedAnnouncer(ctx context.Context, auth0Config auth0.Config) pr
 	return announcer
 }
 
-// startProvisioningConsumer reads the Auth0 events stream on one replica.
+// logEventsConsumerFailure logs why the Auth0 events consumer is not running.
+// When a user replica depends on it the message says so, because the service
+// stays up and the replica silently goes stale.
+func logEventsConsumerFailure(ctx context.Context, replicaAttached bool, msg string, err error) {
+	if replicaAttached {
+		msg += ", the user replica will not receive Auth0 events"
+	}
+	slog.ErrorContext(ctx, msg, "error", err)
+}
+
+// startEventsConsumer reads the Auth0 events stream on one replica. It keeps
+// the user replica current when there is one, and also provisions CDP members
+// when PROVISIONING_CONSUMER_ENABLED is true. Without either it does not start.
 //
 // The stream fans out rather than load balancing — every connection receives
 // every event — so the consumer runs under a lease and the replicas that do
 // not hold it stand by.
-func startProvisioningConsumer(ctx context.Context) {
-	if os.Getenv(constants.ProvisioningConsumerEnabledEnvKey) != "true" {
+//
+// The "provisioning" in the lease, offset bucket and environment variable names
+// is technical debt: they predate the replica and are kept so the stored
+// stream position survives.
+func startEventsConsumer(ctx context.Context, replica *userReplica) {
+	provisioningEnabled := os.Getenv(constants.ProvisioningConsumerEnabledEnvKey) == "true"
+	if replica == nil && !provisioningEnabled {
 		slog.InfoContext(ctx, "Auth0 events consumer is disabled")
 		return
 	}
 
-	orchestrator := newProvisioningOrchestrator(ctx)
-	if orchestrator == nil {
+	// CDP provisioning is optional. When it is enabled but cannot be built,
+	// the consumer still feeds the replica.
+	var orchestrator provisioning.Orchestrator
+	if provisioningEnabled {
+		orchestrator = newProvisioningOrchestrator(ctx)
+	}
+	if orchestrator == nil && replica == nil {
 		return
 	}
 
-	auth0Config, ok := newProvisioningAuth0Config(ctx)
-	if !ok {
+	auth0Config, err := newProvisioningAuth0Config(ctx)
+	if err != nil {
+		logEventsConsumerFailure(ctx, replica != nil, "failed to configure Auth0 for the events consumer", err)
 		return
 	}
-	// The announcer keeps the tenant domain: the events override below applies
-	// only to the events client, since the stream host may not serve the
-	// Management API.
-	announcerConfig := auth0Config
+	// The announcer and the user record reader keep the tenant domain: the
+	// events override below applies only to the events client, since the stream
+	// host may not serve the Management API.
+	managementConfig := auth0Config
 	// Production reaches Auth0 through a custom domain. The override exists
 	// because it is unconfirmed whether every custom domain serves
 	// /api/v2/events.
@@ -337,19 +364,39 @@ func startProvisioningConsumer(ctx context.Context) {
 
 	eventsClient, err := auth0.NewEventsClient(auth0.EventsConfig{}, auth0Config)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to create the Auth0 events client", "error", err)
+		logEventsConsumerFailure(ctx, replica != nil, "failed to create the Auth0 events client", err)
 		return
 	}
 
 	namespace := k8s.PodNamespace()
 	if namespace == "" {
-		slog.ErrorContext(ctx, "cannot determine the pod namespace, not starting the consumer")
+		logEventsConsumerFailure(ctx, replica != nil, "failed to start the Auth0 events consumer",
+			errors.New("cannot determine the pod namespace"))
 		return
 	}
 
 	// The announcer is optional: if it cannot be built the consumer still
-	// provisions, and only the user_email_verified event is lost.
-	announcer := newEmailVerifiedAnnouncer(ctx, announcerConfig)
+	// provisions, and only the user_email_verified event is lost. It belongs
+	// to the CDP flow, so a replica-only consumer has none.
+	var announcer provisioning.Announcer
+	if orchestrator != nil {
+		announcer = newEmailVerifiedAnnouncer(ctx, managementConfig)
+	}
+
+	// The replica needs the full user when an event may omit fields.
+	// Retries stay off and the call is bounded for the same reason as
+	// provisioning's: one event is handled at a time while holding the lease.
+	var users *auth0.UserRecordReader
+	if replica != nil {
+		users, err = auth0.NewUserRecordReader(httpclient.Config{
+			Timeout:    provisioningAuth0Timeout,
+			MaxRetries: 0,
+		}, managementConfig)
+		if err != nil {
+			logEventsConsumerFailure(ctx, true, "failed to create the Auth0 user record reader", err)
+			return
+		}
+	}
 
 	lease := k8s.LeaseConfig{
 		Name:      constants.LeaseNameProvisioningConsumer,
@@ -364,29 +411,42 @@ func startProvisioningConsumer(ctx context.Context) {
 		// take down every unrelated subscription with it.
 		offsets, err := openProvisioningOffsetStore(ctx)
 		if err != nil {
-			slog.ErrorContext(ctx, "gave up opening the provisioning offset bucket", "error", err)
+			logEventsConsumerFailure(ctx, replica != nil, "gave up opening the Auth0 events offset bucket", err)
 			return
 		}
 
-		consumer, err := provisioning.NewConsumer(
+		consumerOptions := []provisioning.ConsumerOption{
 			provisioning.WithEventsClient(eventsClient),
-			provisioning.WithProvisioner(orchestrator),
-			provisioning.WithAnnouncer(announcer),
 			provisioning.WithOffsetStore(offsets),
 			provisioning.WithReplayWindow(provisioningReplayWindow(ctx)),
-		)
+		}
+		if orchestrator != nil {
+			consumerOptions = append(consumerOptions,
+				provisioning.WithProvisioner(orchestrator),
+				provisioning.WithAnnouncer(announcer),
+			)
+		}
+		if replica != nil {
+			consumerOptions = append(consumerOptions,
+				provisioning.WithReplica(replica.applier),
+				provisioning.WithUserRecordReader(users),
+			)
+		}
+
+		consumer, err := provisioning.NewConsumer(consumerOptions...)
 		if err != nil {
-			slog.ErrorContext(ctx, "failed to create the Auth0 events consumer", "error", err)
+			logEventsConsumerFailure(ctx, replica != nil, "failed to create the Auth0 events consumer", err)
 			return
 		}
 
 		if err := k8s.RunAsLeader(ctx, lease, consumer.Run); err != nil {
-			slog.ErrorContext(ctx, "the Auth0 events consumer stopped", "error", err)
+			logEventsConsumerFailure(ctx, replica != nil, "the Auth0 events consumer stopped", err)
 		}
 	}()
 }
 
-// provisioningCursorBucket is the offset bucket name the chart rendered.
+// provisioningCursorBucket is the offset bucket name the chart rendered. The name is
+// technical debt: the cursor serves the user replica as well as CDP.
 func provisioningCursorBucket() string {
 	if name := strings.TrimSpace(os.Getenv(constants.ProvisioningCursorBucketEnvKey)); name != "" {
 		return name
@@ -505,6 +565,7 @@ func subjectSubscriptions(messageHandlerService *MessageHandlerService) map[stri
 		constants.UserSearchSubject:                   messageHandlerService.HandleMessage,
 		constants.UserAccountReadSubject:              messageHandlerService.HandleMessage,
 		constants.UserAccountSearchSubject:            messageHandlerService.HandleMessage,
+		constants.UserMergeNotifySubject:              messageHandlerService.HandleMessage,
 	}
 }
 
@@ -517,6 +578,23 @@ func QueueSubscriptions(ctx context.Context) error {
 
 	userReaderWriter := newUserReaderWriter(ctx)
 
+	// Authelia has no event stream, so the replica is mirrored from the
+	// service's own requests instead of fed by the Auth0 events consumer.
+	mirrorAuthelia := os.Getenv(constants.UserRepositoryTypeEnvKey) == constants.UserRepositoryTypeAuthelia
+
+	var replicaOpts []userreplica.ApplierOption
+	if mirrorAuthelia {
+		replicaOpts = append(replicaOpts, userreplica.WithAnyBaseAccount())
+	}
+	replica, err := newUserReplica(ctx, replicaOpts...)
+	if err != nil {
+		return fmt.Errorf("user replica: %w", err)
+	}
+	activeReplica.Store(replica)
+	if replica != nil && mirrorAuthelia {
+		userReaderWriter = userreplica.NewMirror(userReaderWriter, replica.applier)
+	}
+
 	opts := []service.MessageHandlerOrchestratorOption{
 		service.WithUserWriterForMessageHandler(userReaderWriter),
 		service.WithUserReaderForMessageHandler(userReaderWriter),
@@ -524,7 +602,14 @@ func QueueSubscriptions(ctx context.Context) error {
 		service.WithIdentityLinkerForMessageHandler(userReaderWriter),
 		service.WithIdentityUnlinkerForMessageHandler(userReaderWriter),
 		service.WithPasswordHandlerForMessageHandler(userReaderWriter),
-		service.WithEventPublisherForMessageHandler(natsClient),
+		service.WithEventPublisherForMessageHandler(getNATSClient()),
+	}
+
+	if replica != nil {
+		opts = append(opts,
+			service.WithUserMergeNotifierForMessageHandler(replica.applier),
+			service.WithUsernameResolverForMessageHandler(replica.applier),
+		)
 	}
 
 	// Only wire the alias manager for backends that meaningfully support
@@ -586,7 +671,10 @@ func QueueSubscriptions(ctx context.Context) error {
 		}
 	}
 
-	startProvisioningConsumer(ctx)
+	if replica != nil {
+		replica.startRelay(ctx)
+	}
+	startEventsConsumer(ctx, eventsReplica(userRepoType, replica))
 
 	slog.DebugContext(ctx, "NATS subscriptions started successfully")
 	return nil
@@ -595,5 +683,14 @@ func QueueSubscriptions(ctx context.Context) error {
 // getNATSClient returns the initialized NATS client
 // This is a helper function to access the client for subscription management
 func getNATSClient() *nats.NATSClient {
-	return natsClient
+	return natsClient.Load()
+}
+
+// natsReady reports whether the service is connected to NATS.
+func natsReady(ctx context.Context) error {
+	client := getNATSClient()
+	if client == nil {
+		return errors.New("the NATS client has not started")
+	}
+	return client.IsReady(ctx)
 }

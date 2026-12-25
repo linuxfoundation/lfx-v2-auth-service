@@ -90,6 +90,41 @@ The NATS client can be configured using environment variables:
 - `NATS_MAX_RECONNECT`: Maximum reconnection attempts (default: `3`)
 - `NATS_RECONNECT_WAIT`: Time between reconnection attempts (default: `2s`)
 
+##### Database Configuration
+
+The user replica and identity event outbox live in Postgres. The connection is
+read from `DATABASE_URL`, or composed from the standard `PGHOST`, `PGPORT`,
+`PGUSER`, `PGPASSWORD`, `PGDATABASE` and `PGSSLMODE` variables. The schema is
+managed with embedded [golang-migrate](https://github.com/golang-migrate/migrate)
+migrations in `internal/infrastructure/postgres/migrations`, and queries in
+`internal/infrastructure/postgres/queries` are compiled with
+[sqlc](https://sqlc.dev) (`make sqlc`).
+
+The Helm chart's `database.mode` selects where the connection comes from:
+`database` (the default; a CloudNativePG `Database` on the `lfx-platform` local
+cluster), `cluster+database` (also renders the Cluster), or `external` (an
+existing Secret, as in all deployed environments). For local development
+without Kubernetes, `make db-local` starts a throwaway Postgres.
+
+In `external` mode the chart sets `PGSSLMODE` from `database.external.sslMode`,
+which defaults to `require`: the connection is encrypted, but the server is not
+verified. To verify it, set `database.external.caBundle.existingConfigMap` to a
+ConfigMap with the database's root certificates and `sslMode` to `verify-full`.
+
+> [!IMPORTANT]
+> Do not configure the database in an environment until its v1-to-Auth0
+> `user_metadata` backfill, including `user_metadata.meeting_email`, has
+> completed. The replica records whatever Auth0 holds as its baseline, so a
+> metadata migration that runs afterwards is published as a flood of change
+> events.
+
+When a database is configured it is required: the service fails to start if it
+cannot connect or migrate, and `/readyz` fails until the replica has started and
+while the database does not answer. `/readyz` also fails while the service is not
+connected to NATS. With the Auth0 user repository, a configured
+database also starts the Auth0 events consumer, which keeps the replica current;
+CDP provisioning is added only when `PROVISIONING_CONSUMER_ENABLED` is `true`.
+
 ##### Auth0 Configuration
 
 The Auth0 integration can be configured using environment variables:
@@ -150,6 +185,27 @@ To create a new release of the auth service:
 - Both container images (auth-service) and the Helm chart are published together in a single workflow.
 - Pull request builds (`ko-build-branch.yaml`) only verify the container build;
   the workflow does not publish images or hold package write permission.
+
+### Backfilling the User Replica
+
+`cmd/user-replica-backfill` copies every Auth0 user into the user replica. It
+applies each user through the same code the events consumer uses, so a user the
+event stream has already replicated is only brought up to date, and an older
+record never overwrites a newer one. Run it once after the replica is deployed.
+
+```bash
+# Count the users only; nothing is written (the default).
+go run ./cmd/user-replica-backfill
+
+# Write to the database named by DATABASE_URL or the PG* variables.
+go run ./cmd/user-replica-backfill --dry-run=false --live
+```
+
+It reads the same `AUTH0_*` settings as the service and needs the Management API
+`read:users` scope. By default a user the replica has not seen publishes no
+identity events (`--silent=false` publishes them). `--limit N` stops after N
+users and `--query` narrows the Auth0 user search. The exit code is non-zero if
+any user could not be applied; the run can be repeated safely.
 
 ### Verifying Release Images
 

@@ -56,8 +56,15 @@ Every event has the same envelope. Event-specific fields are in `data`.
 - `occurred_at` (string, required): when the change happened, in RFC 3339
   UTC.
 - `user.sub` (string, required): the user's subject identifier (Auth0 `sub`,
-  or the Authelia UUID in local development).
-- `user.username` (string, required): the user's LFID username.
+  or the Authelia UUID in local development). **Warning:** the `sub` is an
+  opaque Auth0 identifier for Auth0 REST operations only. It is not the
+  LFID and must never be parsed, stripped of its `auth0|` prefix, or shown
+  as a username or display text. Do not expose it outside such operations
+  without carrying this warning to the consumer.
+- `user.username` (string, required): the user's LFID username. It is the
+  `username` of the base account (an account whose `sub` starts with
+  `auth0|`), never derived from the `sub` or from an identity's `user_id`.
+  An event is published only for an account that has one.
 - `data` (object, required): the event-specific fields below. It is an empty
   object for events that have none.
 
@@ -80,6 +87,9 @@ Every event has the same envelope. Event-specific fields are in `data`.
   - Email events are published only for verified addresses. An address is
     announced with `email_added` when it is verified, and an unverified
     address never appears in any event.
+  - In `primary_email_changed`, `old_email` is an empty string when the
+    account had no verified primary address before, such as a new account.
+    `new_email` is never empty.
   - In `meeting_email_changed`, `old_email` is an empty string when no
     meeting-invitation address was set, and `new_email` is an empty string
     when it is reset to the default. Empty values are not addresses.
@@ -95,6 +105,10 @@ Every event has the same envelope. Event-specific fields are in `data`.
 - `changed_fields` (array of string): the profile fields that changed, such
   as `name` or `picture`. Values are not included; consumers read the
   current profile through the auth service.
+- In `meeting_email_changed`, the address comes from the `meeting_email` key
+  of the user's `user_metadata`, which the user can write. It is reported
+  only while it matches one of the account's verified addresses, and reads
+  as empty otherwise.
 - `merged_user` (object): `sub` and `username` of the account merged into
   `user`. `user` (in the envelope, not `data`) is the surviving account.
   When an account is deleted because it was merged into another, the auth
@@ -118,7 +132,14 @@ Every event has the same envelope. Event-specific fields are in `data`.
    address cannot be removed. Removing one of them first moves the role away
    from it (for the meeting-invitation address, possibly a reset to the
    default), so `primary_email_changed` or `meeting_email_changed` comes
-   before the address's `email_removed`.
+   before the address's `email_removed`. There is one exception, which only a
+   change made directly in the identity provider can cause: when the primary
+   address becomes unverified, or is replaced by an unverified one, no verified
+   primary is left to announce. `email_removed` is then published for the old
+   primary without a `primary_email_changed` before it, unless a linked email
+   identity still verifies that address. A consumer keeps its current primary
+   until a `primary_email_changed`, with an empty `old_email`, names the next
+   verified one.
 
 ## Replaced subjects
 

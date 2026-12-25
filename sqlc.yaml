@@ -1,0 +1,13 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+---
+version: "2"
+sql:
+  - engine: postgresql
+    schema: internal/infrastructure/postgres/migrations
+    queries: internal/infrastructure/postgres/queries
+    gen:
+      go:
+        package: sqlcgen
+        out: internal/infrastructure/postgres/sqlcgen
+        sql_package: pgx/v5

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/infrastructure/auth0"
+	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
@@ -100,7 +101,14 @@ const forbiddenRetryInterval = 5 * time.Minute
 // park provisioning for longer than this.
 const maxRateLimitWait = 5 * time.Minute
 
-// Consumer reads the Auth0 events stream and provisions the users it names.
+// replicaApplyTimeout bounds one write to the user replica. This goroutine is
+// the only stream reader and keeps the leader Lease while it waits, so a
+// database that stops answering must not hold it. An expired write counts as
+// the database being unavailable, and the event is retried.
+const replicaApplyTimeout = 30 * time.Second
+
+// Consumer reads the Auth0 events stream, applies the users it names to the
+// user replica, and, when a provisioner is set, provisions them in CDP.
 //
 // Exactly one replica may run it. The stream has no competing-consumer
 // semantics: every connection receives every event, so a second reader
@@ -109,6 +117,8 @@ type Consumer struct {
 	events       auth0.EventsClient
 	provisioner  Orchestrator
 	announcer    Announcer
+	replica      Replica
+	users        UserRecordReader
 	offsets      OffsetStore
 	eventTypes   []string
 	replayWindow time.Duration
@@ -122,9 +132,15 @@ type Consumer struct {
 	stuckBackoff     time.Duration
 	maxRateLimitWait time.Duration
 
-	// Failure bookkeeping for the message currently being retried.
-	failedOffset string
-	failedCount  int
+	// applyTimeout is a field for the same reason.
+	applyTimeout time.Duration
+
+	// Failure bookkeeping for the message currently being retried. The replica
+	// and provisioning count separately: with a shared count, the replica
+	// giving up on an event would restart provisioning at attempt one on every
+	// replay, and an event that fails in both would never be moved past.
+	replicaAttempts   attempts
+	provisionAttempts attempts
 
 	// Progress bookkeeping for the offset the current connection resumed
 	// from. Touched only by Run's goroutine.
@@ -158,7 +174,8 @@ func WithEventsClient(client auth0.EventsClient) ConsumerOption {
 	return func(c *Consumer) { c.events = client }
 }
 
-// WithProvisioner sets the orchestrator each event is handed to.
+// WithProvisioner sets the orchestrator each event is handed to. It is
+// optional: without one the consumer only feeds the user replica.
 func WithProvisioner(orchestrator Orchestrator) ConsumerOption {
 	return func(c *Consumer) { c.provisioner = orchestrator }
 }
@@ -167,6 +184,32 @@ func WithProvisioner(orchestrator Orchestrator) ConsumerOption {
 // event. It is optional: without one, no event is published.
 func WithAnnouncer(announcer Announcer) ConsumerOption {
 	return func(c *Consumer) { c.announcer = announcer }
+}
+
+// Replica applies Auth0 user changes to the user replica.
+type Replica interface {
+	Apply(ctx context.Context, change userreplica.Change) error
+}
+
+// WithReplica sets the user replica every user event is applied to. It also
+// subscribes the consumer to user.deleted, which only the replica acts on.
+func WithReplica(replica Replica) ConsumerOption {
+	return func(c *Consumer) {
+		c.replica = replica
+		c.eventTypes = append(c.eventTypes, EventTypeUserDeleted)
+	}
+}
+
+// UserRecordReader reads a user's full record from the Auth0 Management API.
+type UserRecordReader interface {
+	ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error)
+}
+
+// WithUserRecordReader sets where the full record is read when an event may omit
+// fields the user has, or cannot be ordered against the stored user. Without
+// one, an absent field is taken as cleared, and the event is taken as newer.
+func WithUserRecordReader(reader UserRecordReader) ConsumerOption {
+	return func(c *Consumer) { c.users = reader }
 }
 
 // WithOffsetStore sets where the stream position is persisted.
@@ -190,6 +233,7 @@ func NewConsumer(options ...ConsumerOption) (*Consumer, error) {
 		refusalBackoff:   forbiddenRetryInterval,
 		stuckBackoff:     stuckOffsetRetryInterval,
 		maxRateLimitWait: maxRateLimitWait,
+		applyTimeout:     replicaApplyTimeout,
 	}
 	for _, option := range options {
 		option(consumer)
@@ -198,8 +242,8 @@ func NewConsumer(options ...ConsumerOption) (*Consumer, error) {
 	switch {
 	case consumer.events == nil:
 		return nil, errs.NewValidation("an events client is required")
-	case consumer.provisioner == nil:
-		return nil, errs.NewValidation("a provisioning orchestrator is required")
+	case consumer.provisioner == nil && consumer.replica == nil:
+		return nil, errs.NewValidation("a user replica or a provisioning orchestrator is required")
 	case consumer.offsets == nil:
 		return nil, errs.NewValidation("an offset store is required")
 	}
@@ -462,13 +506,35 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 		"data_keys", topLevelKeys(message.Data),
 	)
 
-	event, user, err := provisionRequest(message)
+	event, record, err := parseStreamRecord(message.Data)
 	if err != nil {
 		// Re-reading the same bytes cannot help, so move past it rather than
 		// reconnecting onto the same failure.
 		slog.WarnContext(ctx, "skipping unparseable Auth0 event",
 			"error", err,
 			"event_type", message.Type,
+		)
+		c.count(ctx, event, "", "rejected")
+		return c.advance(ctx, message.Offset)
+	}
+
+	if c.replica != nil {
+		if err := c.applyReplica(ctx, message, event, record); err != nil {
+			return err
+		}
+	}
+	if c.provisioner == nil || event.Type == EventTypeUserDeleted {
+		return c.advance(ctx, message.Offset)
+	}
+
+	// Only provisioning reads the typed record, so a record that does not fit
+	// it is skipped for provisioning alone; the replica has already stored it.
+	user, err := decodeEventUser(record)
+	if err != nil {
+		slog.WarnContext(ctx, "skipping provisioning for an Auth0 event that does not match the expected user shape",
+			"error", err,
+			"event_id", event.ID,
+			"event_type", event.Type,
 		)
 		c.count(ctx, event, "", "rejected")
 		return c.advance(ctx, message.Offset)
@@ -521,7 +587,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 			return err
 		}
 
-		if c.exhausted(message.Offset) {
+		if c.provisionAttempts.exhausted(message.Offset) {
 			slog.ErrorContext(ctx, "giving up on an event after repeated failures, moving past it",
 				"error", err,
 				"event_id", event.ID,
@@ -529,7 +595,6 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 				"attempts", maxEventAttempts,
 			)
 			c.count(ctx, event, request.UserID, "abandoned")
-			c.forgetFailedEvent()
 			return c.advance(ctx, message.Offset)
 		}
 
@@ -537,7 +602,7 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 			"error", err,
 			"event_id", event.ID,
 			"user_id", redaction.Redact(request.UserID),
-			"attempt", c.failedCount,
+			"attempt", c.provisionAttempts.count,
 		)
 		c.count(ctx, event, request.UserID, "failed")
 		return err
@@ -547,8 +612,8 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 	// at-least-once, so a reconnect replays events that already succeeded
 	// ahead of the one that did not; clearing on any of those would hold the
 	// poison event at attempt one forever and the ceiling would never arrive.
-	if message.Offset == c.failedOffset {
-		c.forgetFailedEvent()
+	if message.Offset == c.provisionAttempts.offset {
+		c.provisionAttempts.forget()
 	}
 
 	slog.InfoContext(ctx, "completed Auth0 event",
@@ -563,6 +628,124 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 	return c.advance(ctx, message.Offset)
 }
 
+// applyReplica applies the event to the user replica.
+//
+// A failure ends the connection so the event is retried. While the database is
+// unavailable the event waits for it and no attempt is counted: no event behind
+// it could be applied either, and a deletion that is dropped leaves the user's
+// data in the replica for good, since a deleted user has no next event. Any
+// other failure is retried up to the same ceiling as provisioning, past which
+// the event is dropped, because a poisoned event must not wedge the stream for
+// everyone behind it. A rate limit while reading the user's full record is not
+// the event's fault and is not counted either. It returns nil when the event is
+// dropped or applied, and the error when the connection should end.
+func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
+	kind := userreplica.KindUpsert
+	if event.Type == EventTypeUserDeleted {
+		kind = userreplica.KindDelete
+	}
+	eventTime, _ := time.Parse(time.RFC3339Nano, event.Time)
+
+	err := c.applyChange(ctx, event, userreplica.Change{
+		Kind: kind, Record: record, EventTime: eventTime,
+		MayOmitFields: c.users != nil && kind == userreplica.KindUpsert,
+	})
+	if err == nil {
+		return nil
+	}
+
+	if limited, ok := rateLimit(err); ok {
+		slog.WarnContext(ctx, "reading the full user for the replica is rate limited, this event will be retried after the wait",
+			"event_id", event.ID,
+			"retry_after", limited.RetryAfter,
+		)
+		return err
+	}
+
+	var validation errs.Validation
+	if errors.As(err, &validation) {
+		slog.WarnContext(ctx, "skipping an invalid Auth0 event for the replica",
+			"error", err,
+			"event_id", event.ID,
+		)
+		return nil
+	}
+
+	if userreplica.Unavailable(err) {
+		slog.ErrorContext(ctx, "the replica database is unavailable, reconnecting to retry the event",
+			"error", err,
+			"event_id", event.ID,
+			"event_type", event.Type,
+		)
+		return err
+	}
+
+	if c.replicaAttempts.exhausted(message.Offset) {
+		slog.ErrorContext(ctx, "giving up applying an event to the replica, moving past it",
+			"error", err,
+			"event_id", event.ID,
+			"attempts", maxEventAttempts,
+		)
+		// Provisioning can still fail on this event and replay it. The replica
+		// remembers giving up on it and does not start blocking it again.
+		return nil
+	}
+
+	slog.ErrorContext(ctx, "applying an event to the replica failed, reconnecting to retry the event",
+		"error", err,
+		"event_id", event.ID,
+		"attempt", c.replicaAttempts.count,
+	)
+	return err
+}
+
+// applyChange applies one change to the replica. When the event's record may
+// omit fields the user has, or has the same updated_at as a different stored
+// state, the user's full record is read from Auth0 and applied in its place. A
+// user Auth0 no longer has is left as stored, because the deletion is reported
+// by its own event.
+func (c *Consumer) applyChange(ctx context.Context, event Event, change userreplica.Change) error {
+	err := c.applyWithTimeout(ctx, change)
+	if !errors.Is(err, userreplica.ErrPartialRecord) && !errors.Is(err, userreplica.ErrAmbiguousOrder) {
+		return err
+	}
+	reason := err
+
+	var user struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal(change.Record, &user); err != nil {
+		return errs.NewValidation("user record is not valid")
+	}
+	full, err := c.users.ReadUserRecord(ctx, user.UserID)
+	var notFound errs.NotFound
+	if errors.As(err, &notFound) {
+		slog.InfoContext(ctx, "skipping an Auth0 event that needs the full user, because the user no longer exists",
+			"reason", reason,
+			"event_id", event.ID,
+			"user_id", redaction.Redact(user.UserID),
+		)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	slog.DebugContext(ctx, "applying the full user in place of an Auth0 event",
+		"reason", reason,
+		"event_id", event.ID,
+		"user_id", redaction.Redact(user.UserID),
+	)
+	change.Record, change.MayOmitFields = full, false
+	return c.applyWithTimeout(ctx, change)
+}
+
+func (c *Consumer) applyWithTimeout(ctx context.Context, change userreplica.Change) error {
+	ctx, cancel := context.WithTimeout(ctx, c.applyTimeout)
+	defer cancel()
+	return c.replica.Apply(ctx, change)
+}
+
 // restartFromReplayWindow drops the stored offset so the next connection falls
 // back to the replay window. It reports whether the offset is actually gone —
 // a caller that gets false must back off rather than reconnect onto it again.
@@ -575,7 +758,8 @@ func (c *Consumer) restartFromReplayWindow(ctx context.Context) bool {
 		return false
 	}
 
-	c.forgetFailedEvent()
+	c.replicaAttempts = attempts{}
+	c.provisionAttempts = attempts{}
 	c.forgetBarrenOffset()
 	return true
 }
@@ -685,22 +869,47 @@ func (c *Consumer) advance(ctx context.Context, offset string) error {
 	return nil
 }
 
-// exhausted reports whether this offset has failed too many times to keep
-// blocking the stream on it.
-func (c *Consumer) exhausted(offset string) bool {
-	if c.failedOffset != offset {
-		c.failedOffset = offset
-		c.failedCount = 0
-	}
-	c.failedCount++
-	return c.failedCount >= maxEventAttempts
+// attempts counts the failures of the event being retried, identified by its
+// offset, and remembers the events already given up on.
+//
+// Delivery is at-least-once, so a reconnect can replay an event that was given
+// up on ahead of the one now failing. Were it counted again it would take over
+// the count, and two bad events in a row would keep resetting each other and
+// block the stream. The set only grows by events that were dropped, and is
+// cleared by a restart from the replay window.
+type attempts struct {
+	offset    string
+	count     int
+	abandoned map[string]struct{}
 }
 
-// forgetFailedEvent resets the retry bookkeeping. It does not touch the stored
+// exhausted records a failure at this offset, and reports whether it has now
+// failed too many times to keep blocking the stream on it. Once it has, every
+// later failure at the offset reports the same without disturbing the count.
+func (a *attempts) exhausted(offset string) bool {
+	if _, ok := a.abandoned[offset]; ok {
+		return true
+	}
+	if a.offset != offset {
+		a.offset = offset
+		a.count = 0
+	}
+	a.count++
+	if a.count < maxEventAttempts {
+		return false
+	}
+	if a.abandoned == nil {
+		a.abandoned = map[string]struct{}{}
+	}
+	a.abandoned[offset] = struct{}{}
+	a.forget()
+	return true
+}
+
+// forget stops counting the event being retried. It does not touch the stored
 // offset — clearing that is OffsetStore.Clear.
-func (c *Consumer) forgetFailedEvent() {
-	c.failedOffset = ""
-	c.failedCount = 0
+func (a *attempts) forget() {
+	a.offset, a.count = "", 0
 }
 
 // count emits the delivery trace.
@@ -715,10 +924,6 @@ func (c *Consumer) count(ctx context.Context, event Event, userID, outcome strin
 		"user_id", redaction.Redact(userID),
 		"outcome", outcome,
 	)
-}
-
-func provisionRequest(message auth0.EventMessage) (Event, EventUser, error) {
-	return ParseStreamMessage(message.Data)
 }
 
 // topLevelKeys returns the top-level keys of a JSON object, or nil when the

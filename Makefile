@@ -24,6 +24,7 @@ GOARCH := amd64
 # Linting
 GOLANGCI_LINT_VERSION := v2.15.0
 LINT_TIMEOUT := 10m
+SQLC_VERSION := v1.31.1
 LINT_TOOL=$(shell go env GOPATH)/bin/golangci-lint
 GO_FILES=$(shell find . -name '*.go' -not -path './gen/*' -not -path './vendor/*')
 
@@ -43,6 +44,22 @@ deps: ## Install dependencies
 .PHONY: apigen
 apigen: deps ## Generate API code using Goa
 	goa gen github.com/linuxfoundation/lfx-v2-auth-service/cmd/server/design
+
+.PHONY: sqlc
+sqlc: ## Generate the database query code with sqlc
+	go run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) generate
+	@# sqlc cannot emit a file header, so the license is added afterwards.
+	@for file in internal/infrastructure/postgres/sqlcgen/*.go; do \
+		{ printf '%s\n' \
+			'// Copyright The Linux Foundation and each contributor to LFX.' \
+			'// SPDX-License-Identifier: MIT' \
+			''; cat "$$file"; } > "$$file.tmp" && mv "$$file.tmp" "$$file" || exit 1; \
+	done
+
+.PHONY: db-local
+db-local: ## Run a throwaway local Postgres on port 55432 (stop with: docker rm -f auth-service-pg)
+	docker run -d --rm --name auth-service-pg -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=auth_service -p 127.0.0.1:55432:5432 postgres:17
+	@echo "export DATABASE_URL='postgres://postgres@localhost:55432/auth_service?sslmode=disable'"
 
 .PHONY: setup
 setup: ## Setup development environment
