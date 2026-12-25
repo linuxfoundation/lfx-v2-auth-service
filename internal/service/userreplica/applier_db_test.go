@@ -463,6 +463,42 @@ func TestSameTimeRecords(t *testing.T) {
 	}
 }
 
+// A stream record without a readable updated_at is not ordered by the time of its
+// event, which can be later than the stored user's. A deleted user stays deleted
+// without a read.
+func TestRecordWithoutUpdatedAt(t *testing.T) {
+	a, db := testDB(t)
+	record := func(updated, identities string) json.RawMessage {
+		return json.RawMessage(`{"user_id":"auth0|n","username":"n","email":"n@x.com","email_verified":true,` + updated +
+			`"user_metadata":{},"identities":[` + identities + `]}`)
+	}
+	apply := func(record json.RawMessage) error {
+		return a.Apply(context.Background(), Change{
+			Kind: KindUpsert, Record: record, MayOmitFields: true,
+			EventTime: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+		})
+	}
+
+	if err := apply(record("", "")); !errors.Is(err, ErrPartialRecord) {
+		t.Fatalf("first seen: got %v, want ErrPartialRecord", err)
+	}
+	upsert(t, a, string(record(`"updated_at":"2026-01-01T00:00:00Z",`, `{"connection":"github","provider":"github","user_id":7}`)))
+	want := outboxSubjects(t, db)
+	for _, updated := range []string{"", `"updated_at":null,`, `"updated_at":"yesterday",`} {
+		if err := apply(record(updated, "")); !errors.Is(err, ErrPartialRecord) {
+			t.Errorf("%q: got %v, want ErrPartialRecord", updated, err)
+		}
+	}
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Fatalf("a record without a time published %v", got[len(want):])
+	}
+
+	remove(t, a, "auth0|n")
+	if err := apply(record("", "")); err != nil {
+		t.Errorf("deleted user: %v", err)
+	}
+}
+
 // A backfilled user does not replace a different stored user with the same
 // updated_at, and does replace an older one.
 func TestBackfillKeepsSameTimeUser(t *testing.T) {

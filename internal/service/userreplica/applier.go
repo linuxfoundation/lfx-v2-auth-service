@@ -201,6 +201,9 @@ func (a *Applier) parseStored(record json.RawMessage) (snapshot, error) {
 }
 
 func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change Change, incoming snapshot) error {
+	// Any other time can be later than the record's own, which would make an old
+	// record look newer than the stored user.
+	noTime := change.MayOmitFields && incoming.UpdatedAt.IsZero()
 	updatedAt := firstTime(incoming.UpdatedAt, change.EventTime, a.now())
 
 	stored, err := queries.GetUserForUpdate(ctx, incoming.Sub)
@@ -212,6 +215,9 @@ func (a *Applier) upsert(ctx context.Context, queries *sqlcgen.Queries, change C
 	if found && stored.DeletedAt.Valid {
 		slog.DebugContext(ctx, "ignoring an event for a deleted user")
 		return nil
+	}
+	if noTime {
+		return ErrPartialRecord
 	}
 	if found && updatedAt.Before(stored.UpdatedAt.Time) {
 		slog.DebugContext(ctx, "ignoring an event older than the stored user")

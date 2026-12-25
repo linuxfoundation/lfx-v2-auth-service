@@ -128,7 +128,8 @@ sequenceDiagram
   stored row are ignored. When an event has the same `updated_at` as the stored
   row but would change what is announced, either can be the newer one, so the
   consumer reads the full user from the Management API and compares that
-  instead. The backfill keeps the stored row in that case.
+  instead. The backfill keeps the stored row in that case. An event without an
+  `updated_at` cannot be ordered at all, so it causes the same read.
 - **Partial events.** Auth0 does not put every field on every event, and does
   not say how a cleared field looks. When an event omits a field that identity
   events are derived from and the stored row holds, the consumer reads the full
