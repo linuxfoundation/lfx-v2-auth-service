@@ -341,6 +341,59 @@ func TestDeleteBeforeBackfill(t *testing.T) {
 	}
 }
 
+// A deletion needs only the user's ID, so nothing else in its record may keep
+// the user's data in the replica.
+func TestDeleteWithUnusableFields(t *testing.T) {
+	a, db := testDB(t)
+	ctx := context.Background()
+	upsert(t, a, account("auth0|odd", "odd"))
+
+	record := `{"user_id":"auth0|odd","username":"odd","email":["odd@x.com"],"email_verified":"maybe","identities":"none","user_metadata":7}`
+	if err := a.Apply(ctx, Change{Kind: KindDelete, Record: json.RawMessage(record)}); err != nil {
+		t.Fatal(err)
+	}
+
+	row, err := sqlcgen.New(db).GetUser(ctx, "auth0|odd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !row.DeletedAt.Valid || row.UserData != nil {
+		t.Errorf("deleted_at set = %v, user data = %s; want a tombstone without data", row.DeletedAt.Valid, row.UserData)
+	}
+	if event, user := lastEvent(t, db); event != eventUserDeleted || user != "auth0|odd" {
+		t.Errorf("got %s for %s", event, user)
+	}
+}
+
+// A verified flag reported as a string must count the same in the published
+// events and in the database's verified-email lookup.
+func TestStringFlagReachesEmailLookup(t *testing.T) {
+	a, db := testDB(t)
+	upsert(t, a, `{"user_id":"auth0|flag","username":"flag","email":"Flag@x.com","email_verified":"true",
+		"updated_at":"2026-01-01T00:00:00Z","identities":[
+		{"connection":"email","provider":"email","user_id":"e1","profileData":{"email":"alt@x.com","email_verified":"true"}},
+		{"connection":"corp-saml","provider":"samlp","user_id":"s1","profileData":{"email":["c@x.com"],"email_verified":"yes"}}]}`)
+
+	want := []string{
+		SubjectPrefix + eventIdentityLinked,
+		SubjectPrefix + eventEmailAdded,
+		SubjectPrefix + eventEmailAdded,
+		SubjectPrefix + eventPrimaryEmailChanged,
+	}
+	if got := outboxSubjects(t, db); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	var emails []string
+	if err := db.QueryRow(context.Background(),
+		"SELECT user_replica_verified_emails(user_data) FROM user_replica WHERE sub = 'auth0|flag'").Scan(&emails); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(emails)
+	if !slices.Equal(emails, []string{"alt@x.com", "flag@x.com"}) {
+		t.Errorf("verified emails in the database = %v", emails)
+	}
+}
+
 // Nothing is published for an account stored without a username, so the event
 // that supplies one announces everything already stored.
 func TestUsernameAddedLater(t *testing.T) {

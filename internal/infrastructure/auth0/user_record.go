@@ -37,13 +37,16 @@ func NewUserRecordReader(httpConfig httpclient.Config, auth0Config Config) (*Use
 // ReadUserRecord returns the user's record as the Management API returns it,
 // with every field the user has. It can carry identity provider credentials,
 // which the replica removes before storing it.
+//
+// A ServiceUnavailable error means Auth0 could not serve the read, so the same
+// read can succeed later. Any other failure is about the request itself.
 func (r *UserRecordReader) ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error) {
 	if strings.TrimSpace(userID) == "" {
 		return nil, errors.NewValidation("user_id is required")
 	}
 	token, err := r.config.M2MTokenManager.GetToken(ctx)
 	if err != nil {
-		return nil, errors.NewUnexpected("failed to get M2M token to read user", err)
+		return nil, errors.NewServiceUnavailable("failed to get M2M token to read user", err)
 	}
 
 	request := httpclient.NewAPIRequest(
@@ -68,6 +71,10 @@ func (r *UserRecordReader) ReadUserRecord(ctx context.Context, userID string) (j
 			"status_code", statusCode,
 			"user_id", redaction.Redact(userID),
 		)
+		// A negative status means no usable response arrived.
+		if statusCode < 0 || statusCode == http.StatusRequestTimeout || statusCode >= http.StatusInternalServerError {
+			return nil, errors.NewServiceUnavailable("Auth0 could not serve the user", errCall)
+		}
 		return nil, errors.NewUnexpected("failed to read user", errCall)
 	}
 	return record, nil

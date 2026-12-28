@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 )
@@ -21,17 +22,28 @@ import (
 type userRecordTransport struct {
 	status  int
 	body    string
+	err     error
 	request *http.Request
 }
 
 func (t *userRecordTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.request = req
+	if t.err != nil {
+		return nil, t.err
+	}
 	return &http.Response{
 		StatusCode: t.status,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(t.body)),
 		Request:    req,
 	}, nil
+}
+
+// failingTokenSource never yields a token.
+type failingTokenSource struct{}
+
+func (failingTokenSource) Token() (*oauth2.Token, error) {
+	return nil, io.ErrUnexpectedEOF
 }
 
 func TestReadUserRecord(t *testing.T) {
@@ -64,12 +76,44 @@ func TestReadUserRecord(t *testing.T) {
 		assert.True(t, stderrors.As(err, &limited), "got %v", err)
 	})
 
-	t.Run("other failures and a blank ID are errors", func(t *testing.T) {
-		_, err := newReader(&userRecordTransport{status: http.StatusInternalServerError, body: "{}"}).ReadUserRecord(ctx, "auth0|1")
-		require.Error(t, err)
+	// The replica's consumer waits out an unavailable Auth0 and gives up on
+	// anything else, so the two must stay apart.
+	for name, tt := range map[string]struct {
+		transport   userRecordTransport
+		unavailable bool
+	}{
+		"server error":      {userRecordTransport{status: http.StatusInternalServerError, body: "{}"}, true},
+		"gateway error":     {userRecordTransport{status: http.StatusServiceUnavailable, body: "{}"}, true},
+		"request timeout":   {userRecordTransport{status: http.StatusRequestTimeout, body: "{}"}, true},
+		"transport failure": {userRecordTransport{err: io.ErrUnexpectedEOF}, true},
+		"client timeout":    {userRecordTransport{err: context.DeadlineExceeded}, true},
+		"bad request":       {userRecordTransport{status: http.StatusBadRequest, body: "{}"}, false},
+		"forbidden":         {userRecordTransport{status: http.StatusForbidden, body: "{}"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newReader(&tt.transport).ReadUserRecord(ctx, "auth0|1")
 
+			require.Error(t, err)
+			var unavailable errors.ServiceUnavailable
+			assert.Equal(t, tt.unavailable, stderrors.As(err, &unavailable), "got %T", err)
+		})
+	}
+
+	t.Run("a token that cannot be fetched is an outage", func(t *testing.T) {
 		transport := &userRecordTransport{status: http.StatusOK, body: "{}"}
-		_, err = newReader(transport).ReadUserRecord(ctx, " ")
+		reader := newReader(transport)
+		reader.config.M2MTokenManager = &TokenManager{tokenSource: failingTokenSource{}}
+
+		_, err := reader.ReadUserRecord(ctx, "auth0|1")
+
+		var unavailable errors.ServiceUnavailable
+		assert.True(t, stderrors.As(err, &unavailable), "got %T", err)
+		assert.Nil(t, transport.request)
+	})
+
+	t.Run("a blank ID is an error", func(t *testing.T) {
+		transport := &userRecordTransport{status: http.StatusOK, body: "{}"}
+		_, err := newReader(transport).ReadUserRecord(ctx, " ")
 		require.Error(t, err)
 		assert.Nil(t, transport.request)
 	})

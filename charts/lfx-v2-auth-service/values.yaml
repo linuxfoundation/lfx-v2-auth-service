@@ -239,18 +239,20 @@ nats:
 # identity event outbox.
 database:
   # mode selects the database provider:
-  #   "database"         - (default, local development) create a
-  #                        CloudNativePG Database CR against an existing
-  #                        Cluster, such as the one lfx-platform provisions.
-  #                        The CloudNativePG operator must already be
-  #                        installed; this chart does not install it.
+  #   "database"         - (local development) create a CloudNativePG
+  #                        Database CR against an existing Cluster, such as
+  #                        the one lfx-platform provisions. The CloudNativePG
+  #                        operator must already be installed; this chart does
+  #                        not install it.
   #   "cluster+database" - create both a CloudNativePG Cluster and a Database
   #                        CR, for a cluster-less standalone install.
-  #   "external"         - connect to an existing PostgreSQL (shared RDS in
-  #                        deployed environments) through a Kubernetes Secret
-  #                        that is supplied outside this chart. Deployed
-  #                        environments always use this mode.
-  mode: database
+  #   "external"         - (default) connect to an existing PostgreSQL (shared
+  #                        RDS in deployed environments) through a Kubernetes
+  #                        Secret that is supplied outside this chart. Deployed
+  #                        environments always use this mode. Until
+  #                        external.secretName is set, the service runs without
+  #                        a database and the user replica is off.
+  mode: external
 
   # cloudNativePG configures the CloudNativePG Cluster and Database (modes
   # "database" and "cluster+database").

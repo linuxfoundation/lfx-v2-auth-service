@@ -187,8 +187,9 @@ func TestAuth0RecordIncludesLinkedIdentities(t *testing.T) {
 	linked := snap.linkedIdentities()
 	require.Len(t, linked, 2)
 	assert.Equal(t, identity{
-		Provider: "google-oauth2", Connection: "google-oauth2", ID: "123", Email: "jdoe@gmail.test", EmailVerified: true,
+		Provider: "google-oauth2", Connection: "google-oauth2", ID: "123",
 	}, linked["google-oauth2\x00123"])
+	assert.Contains(t, string(record), `"profileData":{"email":"jdoe@gmail.test","email_verified":true}`)
 	assert.Equal(t, "oauth2", linked["gitlab\x00456"].Provider)
 	assert.Equal(t, "jdoe@example.test", snap.primaryEmail())
 }

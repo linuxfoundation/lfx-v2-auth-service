@@ -200,7 +200,9 @@ func WithReplica(replica Replica) ConsumerOption {
 	}
 }
 
-// UserRecordReader reads a user's full record from the Auth0 Management API.
+// UserRecordReader reads a user's full record from the Auth0 Management API. It
+// returns ServiceUnavailable when the read can succeed later; the event then
+// waits for it.
 type UserRecordReader interface {
 	ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error)
 }
@@ -636,9 +638,10 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 // data in the replica for good, since a deleted user has no next event. Any
 // other failure is retried up to the same ceiling as provisioning, past which
 // the event is dropped, because a poisoned event must not wedge the stream for
-// everyone behind it. A rate limit while reading the user's full record is not
-// the event's fault and is not counted either. It returns nil when the event is
-// dropped or applied, and the error when the connection should end.
+// everyone behind it. A rate limit or an Auth0 outage while reading the user's
+// full record is not the event's fault and is not counted either. It returns nil
+// when the event is dropped or applied, and the error when the connection should
+// end.
 func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
 	kind := userreplica.KindUpsert
 	if event.Type == EventTypeUserDeleted {
@@ -673,6 +676,16 @@ func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage,
 
 	if userreplica.Unavailable(err) {
 		slog.ErrorContext(ctx, "the replica database is unavailable, reconnecting to retry the event",
+			"error", err,
+			"event_id", event.ID,
+			"event_type", event.Type,
+		)
+		return err
+	}
+
+	var unavailable errs.ServiceUnavailable
+	if errors.As(err, &unavailable) {
+		slog.ErrorContext(ctx, "Auth0 could not serve the full user for the replica, reconnecting to retry the event",
 			"error", err,
 			"event_id", event.ID,
 			"event_type", event.Type,

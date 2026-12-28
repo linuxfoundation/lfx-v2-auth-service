@@ -101,10 +101,13 @@ migrations in `internal/infrastructure/postgres/migrations`, and queries in
 [sqlc](https://sqlc.dev) (`make sqlc`).
 
 The Helm chart's `database.mode` selects where the connection comes from:
-`database` (the default; a CloudNativePG `Database` on the `lfx-platform` local
-cluster), `cluster+database` (also renders the Cluster), or `external` (an
-existing Secret, as in all deployed environments). For local development
-without Kubernetes, `make db-local` starts a throwaway Postgres.
+`external` (the default; an existing Secret, as in all deployed environments),
+`database` (a CloudNativePG `Database` on the `lfx-platform` local cluster), or
+`cluster+database` (also renders the Cluster). Until
+`database.external.secretName` is set, the default runs the service without a
+database, so set `database.mode=database` to use the replica on a local cluster.
+For local development without Kubernetes, `make db-local` starts a throwaway
+Postgres.
 
 In `external` mode the chart sets `PGSSLMODE` from `database.external.sslMode`,
 which defaults to `require`: the connection is encrypted, but the server is not

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,9 +47,10 @@ type snapshot struct {
 }
 
 type identity struct {
-	Provider      string
-	Connection    string
-	ID            string
+	Provider   string
+	Connection string
+	ID         string
+	// Email and EmailVerified are set for email identities only.
 	Email         string
 	EmailVerified bool
 }
@@ -59,19 +61,49 @@ type rawUser struct {
 	UpdatedAt     string         `json:"updated_at"`
 	DeletedAt     string         `json:"deleted_at"`
 	Email         string         `json:"email"`
-	EmailVerified bool           `json:"email_verified"`
+	EmailVerified flag           `json:"email_verified"`
 	Identities    []rawIdentity  `json:"identities"`
 	UserMetadata  map[string]any `json:"user_metadata"`
 }
 
 type rawIdentity struct {
-	Provider    string `json:"provider"`
-	Connection  string `json:"connection"`
-	UserID      any    `json:"user_id"`
-	ProfileData *struct {
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
-	} `json:"profileData"`
+	Provider   string `json:"provider"`
+	Connection string `json:"connection"`
+	UserID     any    `json:"user_id"`
+	// ProfileData is decoded for email identities only. Other providers fill it
+	// with whatever they report, which must not reject the user.
+	ProfileData json.RawMessage `json:"profileData"`
+}
+
+type rawEmailProfile struct {
+	Email         string `json:"email"`
+	EmailVerified flag   `json:"email_verified"`
+}
+
+// flag is a boolean that Auth0 can also report as a string.
+type flag bool
+
+// UnmarshalJSON accepts a boolean, its string form, or null, which is false.
+func (f *flag) UnmarshalJSON(data []byte) error {
+	var value any
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	switch v := value.(type) {
+	case nil:
+		*f = false
+	case bool:
+		*f = flag(v)
+	case string:
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("flag is not a boolean: %w", err)
+		}
+		*f = flag(parsed)
+	default:
+		return fmt.Errorf("flag has unexpected type %T", value)
+	}
+	return nil
 }
 
 // decodeNumbers decodes JSON keeping numbers exact. Without it a numeric
@@ -83,13 +115,18 @@ func decodeNumbers(record json.RawMessage, into any) error {
 }
 
 // sanitize removes provider credentials from a user record, stores every
-// identity's user_id as a string, and returns the JSON to store. Providers
-// differ on the type of the ID (GitHub reports a number, Google a string), and
-// the replica's identity index matches on the string form.
+// identity's user_id as a string and the email flags as booleans, and returns
+// the JSON to store. Providers differ on the type of the ID (GitHub reports a
+// number, Google a string), and the replica's identity index matches on the
+// string form. The verified-email index only counts a flag that is a boolean.
 func sanitize(record json.RawMessage) (json.RawMessage, error) {
 	var user map[string]any
 	if err := decodeNumbers(record, &user); err != nil {
 		return nil, fmt.Errorf("decode user record: %w", err)
+	}
+	storeFlagAsBool(user)
+	for _, profile := range emailProfiles(user) {
+		storeFlagAsBool(profile)
 	}
 	if identities, ok := user["identities"].([]any); ok {
 		for _, item := range identities {
@@ -108,6 +145,17 @@ func sanitize(record json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("encode user record: %w", err)
 	}
 	return out, nil
+}
+
+// storeFlagAsBool replaces an email_verified reported as a string.
+func storeFlagAsBool(record map[string]any) {
+	value, ok := record["email_verified"].(string)
+	if !ok {
+		return
+	}
+	if parsed, err := strconv.ParseBool(value); err == nil {
+		record["email_verified"] = parsed
+	}
 }
 
 // identityID returns an identity's user_id in its string form, empty when the
@@ -234,7 +282,7 @@ func parseSnapshot(record json.RawMessage) (snapshot, error) {
 	snap.Sub = user.UserID
 	snap.Username = user.Username
 	snap.Email = strings.TrimSpace(user.Email)
-	snap.EmailVerified = user.EmailVerified
+	snap.EmailVerified = bool(user.EmailVerified)
 	snap.UpdatedAt = parseTime(user.UpdatedAt)
 	snap.DeletedAt = parseTime(user.DeletedAt)
 
@@ -244,9 +292,13 @@ func parseSnapshot(record json.RawMessage) (snapshot, error) {
 			Connection: raw.Connection,
 			ID:         identityID(raw.UserID),
 		}
-		if raw.ProfileData != nil {
-			item.Email = strings.TrimSpace(raw.ProfileData.Email)
-			item.EmailVerified = raw.ProfileData.EmailVerified
+		if raw.Connection == constants.EmailConnection && len(raw.ProfileData) > 0 {
+			var profile rawEmailProfile
+			if err := json.Unmarshal(raw.ProfileData, &profile); err != nil {
+				return snap, fmt.Errorf("decode email identity profile: %w", err)
+			}
+			item.Email = strings.TrimSpace(profile.Email)
+			item.EmailVerified = bool(profile.EmailVerified)
 		}
 		snap.Identities = append(snap.Identities, item)
 	}
@@ -267,6 +319,25 @@ func parseSnapshot(record json.RawMessage) (snapshot, error) {
 		snap.Profile[key] = string(encoded)
 	}
 	return snap, nil
+}
+
+// parseDeletion reads the fields a deletion needs: who was deleted and when.
+// Nothing else is read, because a field that cannot be used must not keep a
+// deleted user's data in the replica.
+func parseDeletion(record json.RawMessage) (snapshot, error) {
+	var user map[string]any
+	if err := decodeNumbers(record, &user); err != nil {
+		return snapshot{}, fmt.Errorf("decode user record: %w", err)
+	}
+	text := func(key string) string {
+		value, _ := user[key].(string)
+		return value
+	}
+	return snapshot{
+		Sub:       text("user_id"),
+		Username:  text("username"),
+		DeletedAt: parseTime(text("deleted_at")),
+	}, nil
 }
 
 func parseTime(value string) time.Time {

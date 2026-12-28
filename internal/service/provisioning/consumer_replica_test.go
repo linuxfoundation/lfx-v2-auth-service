@@ -249,9 +249,29 @@ func TestConsumerReplica(t *testing.T) {
 		assert.Equal(t, []string{"o1"}, offsets.saves)
 	})
 
+	t.Run("an event outlasts an Auth0 outage while reading the full user", func(t *testing.T) {
+		replica, offsets := &partialReplica{}, &mockOffsetStore{}
+		users := &mockUserRecords{record: full, err: errs.NewServiceUnavailable("Auth0 could not serve the user")}
+		consumer := newReplicaConsumer(t, replica, offsets, WithUserRecordReader(users))
+		event := replicaEvent(EventTypeUserUpdated, record)
+
+		for range maxEventAttempts * 3 {
+			require.Error(t, consumer.handle(ctx, event))
+		}
+		assert.Empty(t, offsets.saves, "the event must not be dropped while Auth0 is down")
+		for _, change := range replica.changes {
+			assert.True(t, change.MayOmitFields, "the partial record must never be applied as complete")
+		}
+
+		users.err = nil
+		require.NoError(t, consumer.handle(ctx, event))
+		assert.Equal(t, []string{"o1"}, offsets.saves)
+		assert.JSONEq(t, full, string(replica.changes[len(replica.changes)-1].Record))
+	})
+
 	t.Run("an event whose full user cannot be read is dropped after the ceiling", func(t *testing.T) {
 		replica, offsets := &partialReplica{}, &mockOffsetStore{}
-		users := &mockUserRecords{err: errs.NewUnexpected("failed to read user", io.ErrUnexpectedEOF)}
+		users := &mockUserRecords{err: errs.NewUnexpected("failed to read user", errors.New("status code: 400"))}
 		consumer := newReplicaConsumer(t, replica, offsets, WithUserRecordReader(users))
 		event := replicaEvent(EventTypeUserUpdated, record)
 

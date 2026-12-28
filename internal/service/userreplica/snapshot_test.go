@@ -196,3 +196,72 @@ func TestNullIdentityIDIsStable(t *testing.T) {
 		t.Errorf("a replayed record published %v", got)
 	}
 }
+
+// Only an email identity's profile feeds the events, so what another provider
+// reports must not reject the user. Auth0 can report a flag as a string.
+func TestParseSnapshotToleratesProviderFields(t *testing.T) {
+	enterprise := func(profile string) string {
+		return `{"user_id":"auth0|1","username":"jdoe","email":"a@x.com","email_verified":true,
+			"identities":[{"connection":"corp-saml","provider":"samlp","user_id":"s1","profileData":` + profile + `}]}`
+	}
+	tests := []struct {
+		name, record string
+		emails       []string
+	}{
+		{"enterprise string flag", enterprise(`{"email":"b@x.com","email_verified":"yes"}`), []string{"a@x.com"}},
+		{"enterprise email list", enterprise(`{"email":["b@x.com"],"email_verified":true}`), []string{"a@x.com"}},
+		{"enterprise profile of another type", enterprise(`"none"`), []string{"a@x.com"}},
+		{"root string flag, true", `{"user_id":"auth0|1","email":"a@x.com","email_verified":"true"}`, []string{"a@x.com"}},
+		{"root string flag, false", `{"user_id":"auth0|1","email":"a@x.com","email_verified":"false"}`, []string{}},
+		{"email identity string flag", `{"user_id":"auth0|1","identities":[
+			{"connection":"email","user_id":"e1","profileData":{"email":"b@x.com","email_verified":"true"}}]}`, []string{"b@x.com"}},
+		{"email identity without a profile", `{"user_id":"auth0|1","identities":[
+			{"connection":"email","user_id":"e1","profileData":null}]}`, []string{}},
+	}
+	for _, tt := range tests {
+		snap, err := parseSnapshot(json.RawMessage(tt.record))
+		if err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		if got := sortedKeys(snap.verifiedEmails()); !equalStrings(got, tt.emails) {
+			t.Errorf("%s: verified emails = %v, want %v", tt.name, got, tt.emails)
+		}
+	}
+}
+
+// Reading an unusable field that events are derived from as empty would
+// announce a removal that did not happen, so the record is still rejected.
+func TestParseSnapshotRejectsUnusableEventFields(t *testing.T) {
+	for name, record := range map[string]string{
+		"root email list":        `{"user_id":"auth0|1","email":["a@x.com"]}`,
+		"root flag of no value":  `{"user_id":"auth0|1","email_verified":"maybe"}`,
+		"root numeric flag":      `{"user_id":"auth0|1","email_verified":1}`,
+		"email identity list":    `{"user_id":"auth0|1","identities":[{"connection":"email","profileData":{"email":["b@x.com"]}}]}`,
+		"identities not a list":  `{"user_id":"auth0|1","identities":"none"}`,
+		"metadata not an object": `{"user_id":"auth0|1","user_metadata":"none"}`,
+	} {
+		if _, err := parseSnapshot(json.RawMessage(record)); err == nil {
+			t.Errorf("%s: the record was accepted", name)
+		}
+	}
+}
+
+// The verified-email index only counts a JSON true, so a flag reported as a
+// string is stored as a boolean.
+func TestSanitizeStoresFlagsAsBooleans(t *testing.T) {
+	out, err := sanitize(json.RawMessage(`{"user_id":"auth0|1","email_verified":"true","identities":[
+		{"connection":"email","user_id":"e1","profileData":{"email":"b@x.com","email_verified":"true"}},
+		{"connection":"corp-saml","user_id":"s1","profileData":{"email_verified":"yes"}},
+		{"connection":"github","user_id":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"email_verified":true,"identities":[` +
+		`{"connection":"email","profileData":{"email":"b@x.com","email_verified":true},"user_id":"e1"},` +
+		`{"connection":"corp-saml","profileData":{"email_verified":"yes"},"user_id":"s1"},` +
+		`{"connection":"github","user_id":"1"}],"user_id":"auth0|1"}`
+	if string(out) != want {
+		t.Errorf("stored record = %s\nwant %s", out, want)
+	}
+}

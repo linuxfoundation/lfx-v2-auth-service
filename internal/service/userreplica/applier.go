@@ -154,7 +154,11 @@ func NewApplier(db DB, opts ...ApplierOption) *Applier {
 // outbox. It is idempotent: a change already reflected in the stored row
 // produces no events.
 func (a *Applier) Apply(ctx context.Context, change Change) error {
-	incoming, err := parseSnapshot(change.Record)
+	parse := parseSnapshot
+	if change.Kind == KindDelete {
+		parse = parseDeletion
+	}
+	incoming, err := parse(change.Record)
 	if err != nil {
 		return errs.NewValidation("user record is not valid")
 	}
