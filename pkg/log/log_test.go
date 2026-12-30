@@ -416,6 +416,7 @@ func TestInitCommandLogConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("LOG_LEVEL", tt.logLevel)
+			t.Setenv("LOG_ADD_SOURCE", "false")
 
 			prevLogger := slog.Default()
 			prevStderr := os.Stderr
