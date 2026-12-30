@@ -46,8 +46,9 @@ func Unavailable(err error) bool {
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		// A demoted primary still accepts connections and refuses writes.
-		if pgErr.Code == "25006" {
+		switch pgErr.Code {
+		case "25006", // a demoted primary, which accepts connections but no writes
+			"42501": // a missing permission, which fails every change until restored
 			return true
 		}
 		switch pgErr.Code[:min(2, len(pgErr.Code))] {

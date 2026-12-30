@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -133,7 +135,9 @@ func stripNUL(record json.RawMessage) (json.RawMessage, error) {
 }
 
 // withoutNUL returns a decoded JSON value with NUL removed from its strings and
-// keys. A key that is only distinct because of its NUL is dropped.
+// keys. Of the keys that are only distinct because of a NUL, one is kept: the
+// key without a NUL, or else the first in sorted order, so that the same record
+// always gives the same result.
 func withoutNUL(value any) any {
 	switch v := value.(type) {
 	case string:
@@ -145,12 +149,14 @@ func withoutNUL(value any) any {
 		return v
 	case map[string]any:
 		out := make(map[string]any, len(v))
-		for key, item := range v {
+		for _, key := range slices.Sorted(maps.Keys(v)) {
 			clean := strings.ReplaceAll(key, "\x00", "")
-			if _, taken := v[clean]; taken && clean != key {
+			_, exact := v[clean]
+			_, taken := out[clean]
+			if clean != key && (exact || taken) {
 				continue
 			}
-			out[clean] = withoutNUL(item)
+			out[clean] = withoutNUL(v[key])
 		}
 		return out
 	default:

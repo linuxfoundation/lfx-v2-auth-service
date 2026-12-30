@@ -32,6 +32,7 @@ func TestUnavailable(t *testing.T) {
 		{"server shutting down", &pgconn.PgError{Code: "57P01"}, true},
 		{"too many connections", &pgconn.PgError{Code: "53300"}, true},
 		{"demoted primary", &pgconn.PgError{Code: "25006"}, true},
+		{"permission revoked", &pgconn.PgError{Code: "42501"}, true},
 		{"deadlock", &pgconn.PgError{Code: "40P01"}, true},
 		{"constraint violation", &pgconn.PgError{Code: "23514"}, false},
 		{"invalid data", &pgconn.PgError{Code: "22P05"}, false},

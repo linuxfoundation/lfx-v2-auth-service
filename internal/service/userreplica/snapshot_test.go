@@ -283,6 +283,7 @@ func TestStripNUL(t *testing.T) {
 		{"nested values", `{"a":"x\u0000y","b":{"c":["\u0000",12345678901234567890,true,null]}}`,
 			`{"a":"xy","b":{"c":["",12345678901234567890,true,null]}}`},
 		{"keys", `{"a\u0000":1,"b":2,"b\u0000":3}`, `{"a":1,"b":2}`},
+		{"keys that become the same", `{"bi\u0000o":1,"b\u0000io":2,"\u0000bio":3,"bio\u0000":4}`, `{"bio":3}`},
 		{"an escaped backslash is not one", `{"a":"\\u0000"}`, `{"a":"\\u0000"}`},
 	} {
 		got, err := stripNUL(json.RawMessage(tt.record))
