@@ -1,6 +1,6 @@
 # Copyright The Linux Foundation and each contributor to LFX.
 # SPDX-License-Identifier: MIT
-{{- if eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia" }}
+{{- if eq (include "lfx-v2-auth-service.repositoryType" .) "authelia" }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

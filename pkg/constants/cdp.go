@@ -52,9 +52,9 @@ const (
 	// CDPAudienceEnvKey is the M2M audience for the CDP public API.
 	CDPAudienceEnvKey = "CDP_AUDIENCE"
 
-	// ProvisioningConsumerEnabledEnvKey switches on the Auth0 events consumer.
-	// Off unless explicitly enabled, so a deployment that has not been
-	// configured for it does not open a stream.
+	// ProvisioningConsumerEnabledEnvKey switches on the CDP side effects of the
+	// Auth0 events consumer. Off unless explicitly enabled. The consumer also
+	// runs, without CDP, whenever a user replica is configured.
 	ProvisioningConsumerEnabledEnvKey = "PROVISIONING_CONSUMER_ENABLED"
 
 	// ProvisioningReplayWindowEnvKey bounds how far back the consumer restarts

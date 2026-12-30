@@ -30,7 +30,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if or (eq .Values.app.environment.USER_REPOSITORY_TYPE.value "authelia") .Values.provisioningConsumer.enabled }}
+      {{- if or (eq (include "lfx-v2-auth-service.repositoryType" .) "authelia") (include "lfx-v2-auth-service.eventsConsumerEnabled" .) }}
       serviceAccountName: {{ .Chart.Name }}
       {{- end }}
       containers:
@@ -59,9 +59,86 @@ spec:
           # with none of the RBAC, ServiceAccount or bucket it depends on.
           - name: PROVISIONING_CONSUMER_ENABLED
             value: {{ .Values.provisioningConsumer.enabled | quote }}
-          {{- if .Values.provisioningConsumer.enabled }}
+          {{- if include "lfx-v2-auth-service.eventsConsumerEnabled" . }}
+          # The name is technical debt: the cursor serves the replica as well as
+          # CDP provisioning, and is kept so the stored position survives.
           - name: PROVISIONING_CURSOR_BUCKET
             value: {{ .Values.nats.provisioning_cursor_kv_bucket.name | quote }}
+          {{- end }}
+          {{- /*
+          The connection fields are passed as separate Secret-backed variables;
+          the app composes the DSN in-process so the password is never
+          interpolated into the pod spec.
+          */}}
+          {{- if or (eq .Values.database.mode "database") (eq .Values.database.mode "cluster+database") }}
+          {{- $secret := include "lfx-v2-auth-service.cloudNativePGAppSecret" . }}
+          - name: PGHOST
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: host
+          - name: PGPORT
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: port
+          - name: PGUSER
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: username
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secret }}
+                key: password
+          - name: PGDATABASE
+            value: {{ .Values.database.cloudNativePG.databaseName | quote }}
+          {{- else if and .Values.database.external.secretName (eq (default "fields" .Values.database.external.shape) "url") }}
+          - name: DATABASE_URL
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ .Values.database.external.secretKey }}
+          {{- else if .Values.database.external.secretName }}
+          {{- $keys := .Values.database.external.keys }}
+          - name: PGHOST
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "host" $keys.host }}
+          - name: PGPORT
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "port" $keys.port }}
+          - name: PGUSER
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "username" $keys.username }}
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "password" $keys.password }}
+          - name: PGDATABASE
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.database.external.secretName }}
+                key: {{ default "dbname" $keys.dbname }}
+          {{- end }}
+          {{- $caBundle := .Values.database.external.caBundle }}
+          {{- $mountCA := and (eq .Values.database.mode "external") $caBundle.existingConfigMap }}
+          {{- if and (eq .Values.database.mode "external") (include "lfx-v2-auth-service.databaseConfigured" .) }}
+          # The driver reads these for any connection that names no sslmode of
+          # its own. Its default would fall back to plaintext.
+          - name: PGSSLMODE
+            value: {{ default "require" .Values.database.external.sslMode | quote }}
+          {{- if $mountCA }}
+          - name: PGSSLROOTCERT
+            value: {{ printf "%s/%s" (trimSuffix "/" $caBundle.mountPath) $caBundle.key | quote }}
+          {{- end }}
           {{- end }}
           {{- $otelServiceName := .Values.app.otel.serviceName | toString | trim }}
           {{- if ne $otelServiceName "" }}
@@ -121,6 +198,12 @@ spec:
           ports:
             - containerPort: {{ .Values.service.port }}
               name: web
+          {{- if $mountCA }}
+          volumeMounts:
+            - name: database-ca
+              mountPath: {{ $caBundle.mountPath }}
+              readOnly: true
+          {{- end }}
           {{- if .Values.resources }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -143,6 +226,12 @@ spec:
               port: web
             failureThreshold: 30
             periodSeconds: 1
+      {{- if $mountCA }}
+      volumes:
+        - name: database-ca
+          configMap:
+            name: {{ $caBundle.existingConfigMap }}
+      {{- end }}
       {{- with .Values.topologySpreadConstraints }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}

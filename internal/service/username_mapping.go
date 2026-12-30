@@ -8,8 +8,11 @@ package service
 // This logic is derived from lfx-v1-sync-helper (cmd/lfx-v1-sync-helper/username_mapping.go)
 // and handles conversion of LDAP usernames to the "sub" claim format expected by v2 services.
 //
-// NOTE: This mapping is not forward-safe for a future Auth0 native-DB migration.
-// When that migration occurs, this will be replaced with a call to Auth0 with a cache layer.
+// The mapping is the fallback for usernames the user replica does not hold. It
+// is not forward-safe for a native-DB migration, so the derivation, and its
+// hash branch in particular, should be dropped once the replica is trusted as
+// complete and real time. At that point every caller of username_to_sub should
+// be audited for races with new-user creation.
 
 import (
 	"crypto/sha512"

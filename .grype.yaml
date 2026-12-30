@@ -1,0 +1,28 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+---
+# This file replaces MegaLinter's default grype config, so the default
+# threshold and default ignore are repeated here.
+fail-on-severity: "high"
+
+ignore:
+  # MegaLinter default: disputed CVE.
+  - vulnerability: CVE-2018-20225
+
+  # github.com/docker/docker is only required by golang-migrate's own tests
+  # (through dhui/dktest). No package or test in this repository compiles it,
+  # and no fixed version is published under this module path. Check with:
+  #   go list -deps -test ./... | grep docker/docker
+  # Remove these once golang-migrate no longer requires the module.
+  - vulnerability: GO-2026-4887
+    package:
+      name: github.com/docker/docker
+  - vulnerability: GHSA-x86f-5xw2-fm2r
+    package:
+      name: github.com/docker/docker
+  - vulnerability: GHSA-rg2x-37c3-w2rh
+    package:
+      name: github.com/docker/docker
+  - vulnerability: GHSA-7cfq-22r6-qp73
+    package:
+      name: github.com/docker/docker

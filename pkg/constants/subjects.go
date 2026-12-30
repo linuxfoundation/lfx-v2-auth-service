@@ -67,6 +67,11 @@ const (
 	// The subject is of the form: lfx.auth-service.add_alias
 	UserAddAliasSubject = "lfx.auth-service.add_alias"
 
+	// UserMergeNotifySubject is the subject the merge processor calls to tell
+	// the service that one account is being merged into another.
+	// The subject is of the form: lfx.auth-service.user_merge.notify
+	UserMergeNotifySubject = "lfx.auth-service.user_merge.notify"
+
 	// UserSearchSubject is the subject for searching users by LFID, email or name.
 	// The caller must present an access token carrying the can_impersonate claim.
 	// The subject is of the form: lfx.auth-service.user.search
