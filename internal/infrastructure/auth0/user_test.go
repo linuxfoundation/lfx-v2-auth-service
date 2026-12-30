@@ -2919,3 +2919,59 @@ func TestUserReaderWriter_SearchUser_Email_RequiresVerifiedEmail(t *testing.T) {
 		})
 	}
 }
+
+// TestUserReaderWriter_SearchUser_Username_ExactAccount pins the shared
+// username lookup (#2483): a legacy username with a space is held in the root
+// username, since Auth0 stores a generated hash as the database identity id,
+// and only the account that holds the requested username may be returned,
+// wherever Auth0 places it in the results.
+func TestUserReaderWriter_SearchUser_Username_ExactAccount(t *testing.T) {
+	ctx := context.Background()
+
+	spaced := `{"user_id":"auth0|3hRb9Xq","username":"john doe",` +
+		`"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"auth0|3hRb9Xq"}]}`
+	other := `{"user_id":"auth0|johndoe","username":"johndoe",` +
+		`"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"johndoe"}]}`
+	// The root username is the GitHub login's; the LFID of this account is "bob".
+	social := `{"user_id":"github|1","username":"john doe",` +
+		`"identities":[{"connection":"github","provider":"github","user_id":"1"},` +
+		`{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"bob"}]}`
+
+	tests := []struct {
+		name       string
+		results    string
+		wantUserID string // empty means NotFound is expected
+	}{
+		{name: "spaced root username with a generated identity id resolves", results: "[" + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
+		{name: "requested account listed after another account is returned", results: "[" + other + "," + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
+		{name: "social-primary account with the same root username listed first is skipped", results: "[" + social + "," + spaced + "]", wantUserID: "auth0|3hRb9Xq"},
+		{name: "social-primary account with the same root username alone is not returned", results: "[" + social + "]"},
+		{name: "no result matches exactly", results: "[" + other + "]"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &fakeManagementAPI{body: tt.results}
+			rw := newTestReaderWriter(api)
+
+			user, err := rw.SearchUser(ctx, &model.User{Username: "john doe"}, constants.CriteriaTypeUsername)
+
+			require.Equal(t, 1, api.count())
+			assert.Equal(t, "/api/v2/users", api.requests[0].URL.Path)
+			assert.Equal(t,
+				`(username:"john doe" OR identities.user_id:"john doe") AND identities.connection:"Username-Password-Authentication"`,
+				api.requests[0].URL.Query().Get("q"))
+			assert.Equal(t, "v3", api.requests[0].URL.Query().Get("search_engine"))
+
+			if tt.wantUserID == "" {
+				var notFound errors.NotFound
+				require.ErrorAs(t, err, &notFound)
+				assert.Nil(t, user)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantUserID, user.UserID)
+			assert.Equal(t, "john doe", user.Username)
+		})
+	}
+}
