@@ -15,7 +15,7 @@
 //
 // Dry-run by default: live writes require --dry-run=false together with
 // --live. Every CDP call takes one limiter slot (default 50/min); the JSON
-// tally goes to stdout or --out.
+// tally goes to stdout or --out, and JSON logs go to stderr.
 //
 // Environment — the same keys the service uses: AUTH0_DOMAIN (or AUTH0_TENANT),
 // AUTH0_AUDIENCE, the Auth0 M2M client credentials (AUTH0_M2M_CLIENT_ID,
@@ -49,6 +49,7 @@ import (
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	lferrors "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
+	logging "github.com/linuxfoundation/lfx-v2-auth-service/pkg/log"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
 
@@ -761,6 +762,8 @@ func main() {
 
 // realMain carries the deferred signal cleanup; os.Exit in main would skip it.
 func realMain() int {
+	logging.InitCommandLogConfig()
+
 	dryRun := flag.Bool("dry-run", true, "classify and tally only; zero writes")
 	live := flag.Bool("live", false, "authorize live CAS writes (requires --dry-run=false)")
 	ratePerMinute := flag.Int("rate", defaultRatePerMinute, "CDP calls per minute ceiling; every resolve and identity read takes one slot")
