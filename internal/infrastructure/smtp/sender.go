@@ -57,7 +57,7 @@ func (s *Sender) SendEmail(ctx context.Context, message *model.EmailMessage) err
 	}
 
 	slog.DebugContext(ctx, "email sent successfully via SMTP",
-		"host", s.client.Host,
+		"smtp_host", s.client.Host,
 		"port", s.client.Port,
 		"to", redaction.RedactEmail(message.To),
 		"subject", message.Subject,

@@ -45,7 +45,7 @@ func (c *client) sendEmail(ctx context.Context, from, to string, emailBytes []by
 	if err != nil {
 		slog.ErrorContext(ctx, "failed to send email via SMTP",
 			"error", err,
-			"host", c.Host,
+			"smtp_host", c.Host,
 			"port", c.Port,
 		)
 		return errors.NewUnexpected("failed to send email", err)

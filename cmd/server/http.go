@@ -119,7 +119,7 @@ func handleHTTPServer(ctx context.Context, host string, authEndpoints *authservi
 
 		go func() {
 			<-ctx.Done()
-			slog.InfoContext(ctx, "shutting down HTTP server", "host", host)
+			slog.InfoContext(ctx, "shutting down HTTP server", "bind_host", host)
 
 			// Shutdown gracefully with a 30 second timeout.
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -130,7 +130,7 @@ func handleHTTPServer(ctx context.Context, host string, authEndpoints *authservi
 			}
 		}()
 
-		slog.InfoContext(ctx, "HTTP server listening", "host", host)
+		slog.InfoContext(ctx, "HTTP server listening", "bind_host", host)
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 			errc <- err
 		}
