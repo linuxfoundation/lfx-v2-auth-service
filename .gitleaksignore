@@ -1,2 +1,0 @@
-# Ignore false positives in test files
-pkg/jwt/parser_test.go
