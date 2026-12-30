@@ -3,8 +3,30 @@
 
 title = "gitleaks config"
 
-[allowlist]
-description = "Allowlist for false positives"
+# Use the built-in rules; the rest of this file only adds allowlists.
+[extend]
+useDefault = true
+
+# No targetRules: MegaLinter 10 extends this file, which drops rule-targeted allowlists.
+[[allowlists]]
+description = "Test keys and tokens in the JWT parser tests"
+paths = ['''^pkg/jwt/parser_test\.go$''']
+
+[[allowlists]]
+description = "Bare JWT header shown as a placeholder token in docs"
+regexes = ['''^eyJhbGciOiJSUzI1NiIs(InR5cCI6IkpXVCJ9)?\.\.\.$''']
+
+[[allowlists]]
+description = "Sample JWTs with invalid signatures in tests"
+condition = "AND"
 paths = [
-  "pkg/jwt/parser_test.go"
+  '''^internal/service/message_handler_test\.go$''',
+  '''^pkg/httpclient/request_test\.go$''',
+  '''^pkg/redaction/redaction_test\.go$''',
+]
+regexes = [
+  '''\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$''',
+  '''\.abc123def456ghi789jkl012mno345pqr678stu$''',
+  '''\.c2lnbmF0dXJl$''',
+  '''\.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk$''',
 ]
