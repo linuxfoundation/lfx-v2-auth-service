@@ -1,0 +1,13 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+
+# GHSA-fjhj-hvgg-j937 lists no fixed version for the base otlptrace module, so
+# the scan reports every release of it, although the advisory says the module
+# only carried the affected retry code up to v1.2.0. The override is pinned to
+# one version so that it lapses on the next upgrade.
+[[PackageOverrides]]
+ecosystem = "Go"
+name = "go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+version = "1.48.0"
+vulnerability.ignore = true
+reason = "GHSA-fjhj-hvgg-j937: affected code was removed from this module after v1.2.0"
