@@ -38,8 +38,9 @@ func NewUserRecordReader(httpConfig httpclient.Config, auth0Config Config) (*Use
 // with every field the user has. It can carry identity provider credentials,
 // which the replica removes before storing it.
 //
-// A ServiceUnavailable error means Auth0 could not serve the read, so the same
-// read can succeed later. Any other failure is about the request itself.
+// A ServiceUnavailable error means the same read can succeed later: Auth0 could
+// not serve it, or refused this service's credential, which says nothing about
+// the user. Any other failure is about the request itself.
 func (r *UserRecordReader) ReadUserRecord(ctx context.Context, userID string) (json.RawMessage, error) {
 	if strings.TrimSpace(userID) == "" {
 		return nil, errors.NewValidation("user_id is required")
@@ -71,8 +72,13 @@ func (r *UserRecordReader) ReadUserRecord(ctx context.Context, userID string) (j
 			"status_code", statusCode,
 			"user_id", redaction.Redact(userID),
 		)
-		// A negative status means no usable response arrived.
-		if statusCode < 0 || statusCode == http.StatusRequestTimeout || statusCode >= http.StatusInternalServerError {
+		switch {
+		case statusCode == http.StatusUnauthorized, statusCode == http.StatusForbidden:
+			// A rejected token or a missing read:users grant fails every read
+			// until it is restored.
+			return nil, errors.NewServiceUnavailable("Auth0 refused the credential that reads users", errCall)
+		case statusCode < 0, statusCode == http.StatusRequestTimeout, statusCode >= http.StatusInternalServerError:
+			// A negative status means no usable response arrived.
 			return nil, errors.NewServiceUnavailable("Auth0 could not serve the user", errCall)
 		}
 		return nil, errors.NewUnexpected("failed to read user", errCall)

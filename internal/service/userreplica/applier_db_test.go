@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -179,6 +180,37 @@ func lastEvent(t *testing.T, db DB) (string, string) {
 		t.Fatal(err)
 	}
 	return strings.TrimPrefix(subject, SubjectPrefix), sub
+}
+
+// The whole stored payload is what consumers receive, so it must match the
+// contract in docs/events/identity.md field by field.
+func TestStoredEventPayload(t *testing.T) {
+	a, db := testDB(t)
+	wantLast := func(want string) {
+		t.Helper()
+		var payload []byte
+		err := db.QueryRow(context.Background(), "SELECT payload FROM identity_event_outbox ORDER BY seq DESC LIMIT 1").Scan(&payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got, expected any
+		if err := errors.Join(json.Unmarshal(payload, &got), json.Unmarshal([]byte(want), &expected)); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, expected) {
+			t.Errorf("payload = %s\nwant %s", payload, want)
+		}
+	}
+
+	upsert(t, a, account("auth0|a", "a"))
+	upsert(t, a, account("auth0|b", "b"))
+	wantLast(`{"occurred_at":"2026-01-01T00:00:00Z","user":{"sub":"auth0|b","username":"b"},
+		"data":{"old_email":"","new_email":"b@x.com"}}`)
+
+	markMerge(t, a, "auth0|a", "auth0|b")
+	remove(t, a, "auth0|a")
+	wantLast(`{"occurred_at":"2026-02-01T00:00:00Z","user":{"sub":"auth0|b","username":"b"},
+		"data":{"merged_user":{"sub":"auth0|a","username":"a"}}}`)
 }
 
 func TestSubByUsernameIgnoresIdentityID(t *testing.T) {
@@ -362,6 +394,30 @@ func TestDeleteWithUnusableFields(t *testing.T) {
 	}
 	if event, user := lastEvent(t, db); event != eventUserDeleted || user != "auth0|odd" {
 		t.Errorf("got %s for %s", event, user)
+	}
+}
+
+// Postgres refuses a NUL in jsonb, so a user with one must be stored without it,
+// and the same record again must not count as a change.
+func TestRecordWithNULIsStored(t *testing.T) {
+	a, db := testDB(t)
+	record := `{"user_id":"auth0|nul","username":"nul","updated_at":"2026-01-01T00:00:00Z",` +
+		`"identities":[{"connection":"Username-Password-Authentication","user_id":"nul"}],` +
+		`"user_metadata":{"bio":"a\u0000b"}}`
+	upsert(t, a, record)
+
+	row, err := sqlcgen.New(db).GetUser(context.Background(), "auth0|nul")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bio := mustSnapshot(t, string(row.UserData)).Profile["bio"]; bio != `"ab"` {
+		t.Errorf("stored bio = %s", bio)
+	}
+
+	before := len(outboxSubjects(t, db))
+	upsert(t, a, record)
+	if after := len(outboxSubjects(t, db)); before == 0 || after != before {
+		t.Errorf("outbox events: %d, then %d after the same record", before, after)
 	}
 }
 
@@ -549,6 +605,27 @@ func TestRecordWithoutUpdatedAt(t *testing.T) {
 	remove(t, a, "auth0|n")
 	if err := apply(record("", "")); err != nil {
 		t.Errorf("deleted user: %v", err)
+	}
+}
+
+// The backfill's first insert of a user is not a change, so it stores the user
+// and publishes nothing. The user's later deletion is published.
+func TestSilentFirstInsert(t *testing.T) {
+	a, db := testDB(t)
+	change := Change{Kind: KindUpsert, Record: json.RawMessage(account("auth0|s", "s")), Silent: true, KeepSameTime: true}
+	if err := a.Apply(context.Background(), change); err != nil {
+		t.Fatal(err)
+	}
+	if sub, ok, err := a.SubByUsername(context.Background(), "s"); err != nil || !ok || sub != "auth0|s" {
+		t.Errorf("the user was not stored: %q %v %v", sub, ok, err)
+	}
+	if got := outboxSubjects(t, db); len(got) != 0 {
+		t.Errorf("a silent first insert published %v", got)
+	}
+
+	remove(t, a, "auth0|s")
+	if got := outboxSubjects(t, db); !slices.Equal(got, []string{SubjectPrefix + eventUserDeleted}) {
+		t.Errorf("the deletion of a backfilled user published %v", got)
 	}
 }
 

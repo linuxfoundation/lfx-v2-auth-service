@@ -4,12 +4,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
 
 type fakeApplier struct {
@@ -80,6 +84,30 @@ func TestBackfillStopsOnTheLimit(t *testing.T) {
 		if err != nil || got != tt.want {
 			t.Errorf("%s: got %+v %v", tt.name, got, err)
 		}
+	}
+}
+
+// The operator needs to know which user failed, without the full ID in the log.
+func TestBackfillLogsTheFailedUser(t *testing.T) {
+	const id = "auth0|0123456789abcdef"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	record := `{"user_id":"` + id + `"}`
+	if _, err := backfill(context.Background(), walkOf(record), &fakeApplier{failOn: record}, true, false, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var entry struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+		t.Fatalf("log %q: %v", logs.String(), err)
+	}
+	if entry.UserID != redaction.Redact(id) || strings.Contains(logs.String(), id) {
+		t.Errorf("logged %s", logs.String())
 	}
 }
 

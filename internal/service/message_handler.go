@@ -58,6 +58,9 @@ type messageHandlerOrchestrator struct {
 	// userMergeNotifier records merge notifications. Without one the subject
 	// replies that it is unavailable.
 	userMergeNotifier port.UserMergeNotifier
+	// userMergeTimeout bounds the recording of a merge notification. It is a
+	// field rather than the constant so tests need not wait for it.
+	userMergeTimeout time.Duration
 	// usernameResolver, when set, answers username lookups from the user
 	// replica before the derived mapping is used.
 	usernameResolver port.UsernameResolver
@@ -1495,6 +1498,7 @@ func (m *messageHandlerOrchestrator) AddAlias(ctx context.Context, msg port.Tran
 // NewMessageHandlerOrchestrator creates a new message handler orchestrator using the option pattern
 func NewMessageHandlerOrchestrator(opts ...MessageHandlerOrchestratorOption) port.MessageHandler {
 	m := &messageHandlerOrchestrator{
+		userMergeTimeout:      userMergeTimeout,
 		usernameLookupTimeout: usernameLookupTimeout,
 		userAccountLimiter:    newUserAccountLimiter(),
 		userAccountTimeout:    userAccountTimeout,

@@ -1,11 +1,12 @@
 // Copyright The Linux Foundation and each contributor to LFX.
 // SPDX-License-Identifier: MIT
 
-// Package holderwalk enumerates every Auth0 user carrying a stored cdp_uuid.
-// Both CDP repair commands (the Release Gate sampler and the scheduled
-// merge-repair job) walk through this one implementation, so the keyset
-// pagination past Auth0's 1,000-result offset cap and the tie-block drain
-// exist exactly once.
+// Package holderwalk enumerates the Auth0 users matching a search query. Both
+// CDP repair commands (the Release Gate sampler and the scheduled merge-repair
+// job) use it to list the holders of a stored cdp_uuid, which it is named
+// after, and the user replica backfill uses it to visit every user. They share
+// this one implementation, so the keyset pagination past Auth0's 1,000-result
+// offset cap and the tie-block drain exist exactly once.
 package holderwalk
 
 import (
@@ -96,7 +97,8 @@ func (r *walkRow) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Walker enumerates every user carrying a stored cdp_uuid.
+// Walker enumerates Auth0 users: those matching any query with WalkUsers, or
+// the holders of a stored cdp_uuid with ListCDPUUIDHolders.
 type Walker struct {
 	HTTPClient *httpclient.Client
 	Domain     string

@@ -112,7 +112,14 @@ Every event has the same envelope. Event-specific fields are in `data`.
 - `merged_user` (object): `sub` and `username` of the account merged into
   `user`. `user` (in the envelope, not `data`) is the surviving account.
   When an account is deleted because it was merged into another, the auth
-  service publishes `user_merged` instead of `user_deleted`.
+  service publishes `user_merged` instead of `user_deleted`, except in these
+  cases:
+  - If the surviving account was itself merged away by then, `user` is the
+    account it was merged into.
+  - If no surviving account is left, because it was deleted first,
+    `user_deleted` is published for the merged-away account.
+  - If the surviving account has no LFID by then, no event is published for
+    the merge: neither `user_merged` nor `user_deleted`.
 
 ## Consumer rules
 

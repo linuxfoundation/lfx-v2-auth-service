@@ -71,13 +71,44 @@ func TestNotifyUserMerge(t *testing.T) {
 	}
 }
 
-// blockedReplica answers no lookup before its context ends, like a database
-// that cannot be reached.
+// blockedReplica answers nothing before its context ends, like a database that
+// cannot be reached.
 type blockedReplica struct{}
+
+func (blockedReplica) MarkMerge(ctx context.Context, _, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
 
 func (blockedReplica) SubByUsername(ctx context.Context, _ string) (string, bool, error) {
 	<-ctx.Done()
 	return "", false, ctx.Err()
+}
+
+func TestNotifyUserMergeTimeout(t *testing.T) {
+	m := NewMessageHandlerOrchestrator(WithUserMergeNotifierForMessageHandler(blockedReplica{})).(*messageHandlerOrchestrator)
+	if m.userMergeTimeout != userMergeTimeout {
+		t.Fatalf("merge timeout = %v, want %v", m.userMergeTimeout, userMergeTimeout)
+	}
+	m.userMergeTimeout = 10 * time.Millisecond
+
+	// The deadline only keeps a regression from hanging the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := m.NotifyUserMerge(ctx, &mockTransportMessenger{data: []byte(`{"op":"fyi","from_user_id":"a","to_user_id":"b"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got api.UserMergeNotifyResponse
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Success || got.Error != api.ErrMergeUnavailable {
+		t.Errorf("blocked replica: got %+v", got)
+	}
+	if ctx.Err() != nil {
+		t.Error("the notification was not bounded by its own timeout")
+	}
 }
 
 func TestUsernameToSubReplicaTimeout(t *testing.T) {

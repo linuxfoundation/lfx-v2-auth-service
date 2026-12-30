@@ -25,6 +25,20 @@ func eventNames(events []pendingEvent) []string {
 	return names
 }
 
+// renderEvents renders each event as its name and its data in JSON.
+func renderEvents(t *testing.T, events []pendingEvent) []string {
+	t.Helper()
+	rendered := make([]string, 0, len(events))
+	for _, event := range events {
+		data, err := json.Marshal(event.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rendered = append(rendered, event.Name+" "+string(data))
+	}
+	return rendered
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -98,30 +112,46 @@ func TestDiff(t *testing.T) {
 		want     []string
 	}{
 		{"new user", `{}`, `{` + base + `,"identities":[` + gh + `]}`,
-			[]string{"identity_linked", "email_added", "primary_email_changed"}},
+			[]string{
+				`identity_linked {"connection":"github","identity_id":"1","provider":"github"}`,
+				`email_added {"email":"a@x.com"}`,
+				`primary_email_changed {"new_email":"a@x.com","old_email":""}`,
+			}},
 		{"no change", `{` + base + `}`, `{` + base + `}`, []string{}},
 		{"alternate added", `{` + base + `}`, `{` + base + `,"identities":[` + alt + `]}`,
-			[]string{"email_added"}},
+			[]string{`email_added {"email":"b@x.com"}`}},
+		{"primary replaced", `{` + base + `}`, `{"user_id":"auth0|1","username":"jdoe","email":"c@x.com","email_verified":true}`,
+			[]string{
+				`email_added {"email":"c@x.com"}`,
+				`primary_email_changed {"new_email":"c@x.com","old_email":"a@x.com"}`,
+				`email_removed {"email":"a@x.com"}`,
+			}},
 		{"unverified alternate", `{` + base + `}`,
 			`{` + base + `,"identities":[{"connection":"email","user_id":"e","profileData":{"email":"c@x.com","email_verified":false}}]}`,
 			[]string{}},
 		{"unlinked and removed", `{` + base + `,"identities":[` + gh + `,` + alt + `]}`, `{` + base + `}`,
-			[]string{"identity_unlinked", "email_removed"}},
-		{"profile", `{` + base + `,"user_metadata":{"job_title":"a"}}`, `{` + base + `,"user_metadata":{"job_title":"b"}}`,
-			[]string{"profile_updated"}},
+			[]string{
+				`identity_unlinked {"connection":"github","identity_id":"1","provider":"github"}`,
+				`email_removed {"email":"b@x.com"}`,
+			}},
+		{"profile", `{` + base + `,"user_metadata":{"job_title":"a","city":"x"}}`, `{` + base + `,"user_metadata":{"job_title":"b"}}`,
+			[]string{`profile_updated {"changed_fields":["city","job_title"]}`}},
 		{"unmodeled metadata ignored", `{` + base + `}`, `{` + base + `,"user_metadata":{"other":"b"}}`, []string{}},
 		{"database identity not announced", `{` + base + `}`,
 			`{` + base + `,"identities":[{"connection":"Username-Password-Authentication","provider":"auth0","user_id":"h"}]}`,
 			[]string{}},
 		{"meeting email verified", `{` + base + `}`, `{` + base + `,"user_metadata":{"meeting_email":"A@x.com"}}`,
-			[]string{"meeting_email_changed"}},
+			[]string{`meeting_email_changed {"new_email":"a@x.com","old_email":""}`}},
 		{"meeting email unverified", `{` + base + `}`, `{` + base + `,"user_metadata":{"meeting_email":"z@x.com"}}`,
 			[]string{}},
 		{"meeting email before removal", `{` + base + `,"user_metadata":{"meeting_email":"b@x.com"},"identities":[` + alt + `]}`, `{` + base + `}`,
-			[]string{"meeting_email_changed", "email_removed"}},
+			[]string{
+				`meeting_email_changed {"new_email":"","old_email":"b@x.com"}`,
+				`email_removed {"email":"b@x.com"}`,
+			}},
 	}
 	for _, tt := range tests {
-		got := eventNames(diff(mustSnapshot(t, tt.old), mustSnapshot(t, tt.new)))
+		got := renderEvents(t, diff(mustSnapshot(t, tt.old), mustSnapshot(t, tt.new)))
 		if !equalStrings(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 		}
@@ -244,6 +274,24 @@ func TestParseSnapshotRejectsUnusableEventFields(t *testing.T) {
 		if _, err := parseSnapshot(json.RawMessage(record)); err == nil {
 			t.Errorf("%s: the record was accepted", name)
 		}
+	}
+}
+
+func TestStripNUL(t *testing.T) {
+	for _, tt := range []struct{ name, record, want string }{
+		{"without one the record is unchanged", `{ "b": 1, "a": "x" }`, `{ "b": 1, "a": "x" }`},
+		{"nested values", `{"a":"x\u0000y","b":{"c":["\u0000",12345678901234567890,true,null]}}`,
+			`{"a":"xy","b":{"c":["",12345678901234567890,true,null]}}`},
+		{"keys", `{"a\u0000":1,"b":2,"b\u0000":3}`, `{"a":1,"b":2}`},
+		{"an escaped backslash is not one", `{"a":"\\u0000"}`, `{"a":"\\u0000"}`},
+	} {
+		got, err := stripNUL(json.RawMessage(tt.record))
+		if err != nil || string(got) != tt.want {
+			t.Errorf("%s: got %s %v, want %s", tt.name, got, err, tt.want)
+		}
+	}
+	if _, err := stripNUL(json.RawMessage(`{"a":"\u0000"`)); err == nil {
+		t.Error("an invalid record was accepted")
 	}
 }
 

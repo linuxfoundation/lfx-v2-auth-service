@@ -71,6 +71,7 @@ has the full reference (subjects, payloads, examples):
 - **[Aliases](docs/subjects/alias.md)** — claim a system-managed alias email
 - **[User Search](docs/subjects/user_search.md)** — search users by LFID, email, or name (impersonators only)
 - **[User Account Lookup](docs/subjects/user_account.md)** — read an account, and search accounts by name (trusted internal services only)
+- **[User Merge Notification](docs/subjects/user_merge.md)** — tell the service that one account is being merged into another (trusted internal services only)
 - **[User Email Verified](docs/subjects/user_email_verified.md)** — event published when a user is first seen with a verified email
 - **[Identity Events](docs/events/identity.md)** — durable user-change events published under `lfx-events.identity.>`
 - **[Indexer Contract](docs/indexer-contract.md)** — data sent to the indexer service (currently none)

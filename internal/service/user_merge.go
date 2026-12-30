@@ -9,12 +9,18 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/api"
 	errs "github.com/linuxfoundation/lfx-v2-auth-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
+
+// userMergeTimeout bounds the database work of one merge notification.
+// Notifications on a pod are handled one at a time, so a database that stops
+// answering must not hold the ones queued behind it.
+const userMergeTimeout = 5 * time.Second
 
 // NotifyUserMerge handles lfx.auth-service.user_merge.notify: the merge
 // processor tells the service that one account is being merged into another.
@@ -46,7 +52,9 @@ func (m *messageHandlerOrchestrator) NotifyUserMerge(ctx context.Context, msg po
 		return reply(api.UserMergeNotifyResponse{Error: api.ErrMergeUnavailable})
 	}
 
-	if err := m.userMergeNotifier.MarkMerge(ctx, request.FromUserID, request.ToUserID); err != nil {
+	markCtx, cancel := context.WithTimeout(ctx, m.userMergeTimeout)
+	defer cancel()
+	if err := m.userMergeNotifier.MarkMerge(markCtx, request.FromUserID, request.ToUserID); err != nil {
 		var notFound errs.NotFound
 		if errors.As(err, &notFound) {
 			slog.InfoContext(ctx, "user merge notification",

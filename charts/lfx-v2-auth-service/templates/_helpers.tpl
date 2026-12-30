@@ -16,8 +16,15 @@ host, port, username, password and dbname keys.
 Renders "true" when the pod gets a database connection, which is what makes the
 service start the user replica. The connection comes from database.mode, or from
 a DATABASE_URL or PGHOST set in app.environment or app.extraEnv.
+
+An unknown mode fails the render: a mistyped one would otherwise pass the
+connection settings to the pod without the TLS mode, the cursor bucket and the
+RBAC that go with them.
 */ -}}
 {{- define "lfx-v2-auth-service.databaseConfigured" -}}
+{{- if not (has .Values.database.mode (list "database" "cluster+database" "external")) -}}
+{{- fail (printf "database.mode must be \"database\", \"cluster+database\" or \"external\" (got %q)" (toString .Values.database.mode)) -}}
+{{- end -}}
 {{- $configured := or (eq .Values.database.mode "database") (eq .Values.database.mode "cluster+database") (and (eq .Values.database.mode "external") .Values.database.external.secretName) -}}
 {{- $names := list "DATABASE_URL" "PGHOST" -}}
 {{- range $name, $config := .Values.app.environment -}}

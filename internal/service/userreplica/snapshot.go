@@ -114,6 +114,50 @@ func decodeNumbers(record json.RawMessage, into any) error {
 	return decoder.Decode(into)
 }
 
+// stripNUL removes NUL characters from the strings of a record. JSON can carry
+// one as \u0000, but Postgres refuses it in jsonb, so a user with one could
+// never be stored.
+func stripNUL(record json.RawMessage) (json.RawMessage, error) {
+	if !bytes.Contains(record, []byte(`\u0000`)) {
+		return record, nil
+	}
+	var value any
+	if err := decodeNumbers(record, &value); err != nil {
+		return nil, fmt.Errorf("decode user record: %w", err)
+	}
+	out, err := json.Marshal(withoutNUL(value))
+	if err != nil {
+		return nil, fmt.Errorf("encode user record: %w", err)
+	}
+	return out, nil
+}
+
+// withoutNUL returns a decoded JSON value with NUL removed from its strings and
+// keys. A key that is only distinct because of its NUL is dropped.
+func withoutNUL(value any) any {
+	switch v := value.(type) {
+	case string:
+		return strings.ReplaceAll(v, "\x00", "")
+	case []any:
+		for i, item := range v {
+			v[i] = withoutNUL(item)
+		}
+		return v
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			clean := strings.ReplaceAll(key, "\x00", "")
+			if _, taken := v[clean]; taken && clean != key {
+				continue
+			}
+			out[clean] = withoutNUL(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 // sanitize removes provider credentials from a user record, stores every
 // identity's user_id as a string and the email flags as booleans, and returns
 // the JSON to store. Providers differ on the type of the ID (GitHub reports a

@@ -136,8 +136,9 @@ sequenceDiagram
   user from the Management API and compares that instead, so a field that was
   only left out is not reported as removed. For a user or an email identity
   seen for the first time there is nothing to compare with, so any such field
-  that is absent causes the read. While Auth0 cannot serve the read, the event
-  waits and is not dropped.
+  that is absent causes the read. While Auth0 cannot serve the read, or refuses
+  the service's credential for it, the event waits and is not dropped. The
+  events behind it wait too, including those for CDP provisioning.
 - **Deletes and merges.** A deleted user becomes a tombstone: the `sub` and
   deletion time are kept, all personal data is cleared, later events for that
   `sub` are ignored, and the tombstone is purged after 60 days. Auth0 does not

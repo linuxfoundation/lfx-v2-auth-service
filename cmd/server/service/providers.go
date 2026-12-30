@@ -199,8 +199,9 @@ const provisioningBucketRetryWait = 10 * time.Second
 
 // newProvisioningOrchestrator wires the CDP provisioning flow.
 //
-// It returns nil when the CDP configuration is absent, which leaves the
-// consumer unstarted rather than reading a stream it cannot act on.
+// It returns nil when the CDP configuration is absent, which leaves
+// provisioning off. The consumer then starts only if there is a user replica to
+// feed.
 func newProvisioningOrchestrator(ctx context.Context) provisioning.Orchestrator {
 	cdpBaseURL := os.Getenv(constants.CDPBaseURLEnvKey)
 	cdpAudience := os.Getenv(constants.CDPAudienceEnvKey)

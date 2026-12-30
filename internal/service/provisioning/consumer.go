@@ -30,10 +30,11 @@ const (
 // maxEventAttempts bounds how many times one message may break the connection
 // before the consumer gives up on it and moves past.
 //
-// Without a ceiling a single user whose provisioning keeps failing would wedge
-// the stream for everyone behind them. Skipping loses that user from this
-// trigger only — the login self-heal and the population sweep still reach
-// them.
+// Without a ceiling a single user whose event keeps failing would wedge the
+// stream for everyone behind them. For provisioning, skipping loses that user
+// from this trigger only — the login self-heal and the population sweep still
+// reach them. Neither repairs a skipped replica write: the replica stays behind
+// until the user's next event or a backfill run.
 const maxEventAttempts = 5
 
 // maxBarrenReconnects bounds how many times the consumer will reconnect from
@@ -638,10 +639,10 @@ func (c *Consumer) handle(ctx context.Context, message auth0.EventMessage) error
 // data in the replica for good, since a deleted user has no next event. Any
 // other failure is retried up to the same ceiling as provisioning, past which
 // the event is dropped, because a poisoned event must not wedge the stream for
-// everyone behind it. A rate limit or an Auth0 outage while reading the user's
-// full record is not the event's fault and is not counted either. It returns nil
-// when the event is dropped or applied, and the error when the connection should
-// end.
+// everyone behind it. A rate limit, an Auth0 outage or a refused credential
+// while reading the user's full record is not the event's fault and is not
+// counted either. It returns nil when the event is dropped or applied, and the
+// error when the connection should end.
 func (c *Consumer) applyReplica(ctx context.Context, message auth0.EventMessage, event Event, record json.RawMessage) error {
 	kind := userreplica.KindUpsert
 	if event.Type == EventTypeUserDeleted {

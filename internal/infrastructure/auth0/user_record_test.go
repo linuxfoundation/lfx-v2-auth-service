@@ -76,8 +76,8 @@ func TestReadUserRecord(t *testing.T) {
 		assert.True(t, stderrors.As(err, &limited), "got %v", err)
 	})
 
-	// The replica's consumer waits out an unavailable Auth0 and gives up on
-	// anything else, so the two must stay apart.
+	// The replica's consumer waits out an unavailable Auth0 or a refused
+	// credential and gives up on anything else, so the two must stay apart.
 	for name, tt := range map[string]struct {
 		transport   userRecordTransport
 		unavailable bool
@@ -87,8 +87,9 @@ func TestReadUserRecord(t *testing.T) {
 		"request timeout":   {userRecordTransport{status: http.StatusRequestTimeout, body: "{}"}, true},
 		"transport failure": {userRecordTransport{err: io.ErrUnexpectedEOF}, true},
 		"client timeout":    {userRecordTransport{err: context.DeadlineExceeded}, true},
+		"rejected token":    {userRecordTransport{status: http.StatusUnauthorized, body: "{}"}, true},
+		"missing grant":     {userRecordTransport{status: http.StatusForbidden, body: "{}"}, true},
 		"bad request":       {userRecordTransport{status: http.StatusBadRequest, body: "{}"}, false},
-		"forbidden":         {userRecordTransport{status: http.StatusForbidden, body: "{}"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := newReader(&tt.transport).ReadUserRecord(ctx, "auth0|1")

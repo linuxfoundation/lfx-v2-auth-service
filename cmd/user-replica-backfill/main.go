@@ -28,6 +28,7 @@ import (
 	"github.com/linuxfoundation/lfx-v2-auth-service/internal/service/userreplica"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/httpclient"
+	"github.com/linuxfoundation/lfx-v2-auth-service/pkg/redaction"
 )
 
 // errLimitReached stops the walk once -limit users have been visited.
@@ -57,7 +58,15 @@ func backfill(ctx context.Context, walk func(context.Context, func(json.RawMessa
 		change := userreplica.Change{Kind: userreplica.KindUpsert, Record: raw, Silent: silent, KeepSameTime: true}
 		if err := a.Apply(ctx, change); err != nil {
 			t.Failed++
-			slog.WarnContext(ctx, "could not apply a user to the replica", "error", err)
+			var user struct {
+				UserID string `json:"user_id"`
+			}
+			// A record without a readable ID is logged with an empty one.
+			_ = json.Unmarshal(raw, &user)
+			slog.WarnContext(ctx, "could not apply a user to the replica",
+				"error", err,
+				"user_id", redaction.Redact(user.UserID),
+			)
 			return
 		}
 		t.Applied++

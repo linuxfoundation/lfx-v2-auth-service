@@ -48,8 +48,12 @@ or, on failure:
 Errors are an invalid request (including a `from_user_id` or `to_user_id` that
 is not a base account with an LFID), a `from_user_id` that the user replica
 does not hold, and `user merge notification is unavailable` when the service
-has no user replica or the notification could not be recorded. The surviving
-account must also exist in the replica.
+has no user replica or the notification could not be recorded within 5 seconds.
+The surviving account must also exist in the replica.
+
+A caller's request timeout must be longer than 5 seconds to receive that reply.
+Notifications on a pod are handled one at a time, so one can also wait behind
+those sent before it.
 
 ### Effect
 
