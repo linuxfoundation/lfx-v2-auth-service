@@ -95,6 +95,14 @@ spec:
                 - --rate={{ .Values.mergeRepair.rate }}
                 - --limit={{ .Values.mergeRepair.limit }}
                 - --direction={{ .Values.mergeRepair.direction | default "auto" }}
+                # Rendered only when set, so an image without these flags
+                # still starts under this chart.
+                {{- if .Values.mergeRepair.recent }}
+                - --recent={{ int .Values.mergeRepair.recent }}
+                {{- end }}
+                {{- if and .Values.mergeRepair.shards (ne (int .Values.mergeRepair.shards) 1) }}
+                - --shards={{ int .Values.mergeRepair.shards }}
+                {{- end }}
                 - --exit-hold={{ .Values.mergeRepair.exitHoldSeconds }}s
                 {{- if .Values.mergeRepair.noPrefilter }}
                 - --no-prefilter

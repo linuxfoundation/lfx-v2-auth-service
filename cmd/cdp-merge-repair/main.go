@@ -3,9 +3,13 @@
 
 // Command cdp-merge-repair is the scheduled counterpart to the Release Gate's
 // live-sample tool (cmd/cdp-reconcile-sample): instead of sampling, it walks
-// every Auth0 user carrying a stored `cdp_uuid`, re-derives each against live
+// the Auth0 users carrying a stored `cdp_uuid`, re-derives each against live
 // CDP, and repairs the superseded ones whose resolve target provably belongs
 // to the same person (linuxfoundation/segment-web-scripts#43).
+//
+// By default one run walks every holder. A population too large for one run
+// is covered over several: --shards splits it into fixed slices walked one per
+// UTC day, and --recent walks the most recently updated holders every run.
 //
 // Only a resolve to a different member whose identities hold exactly the
 // holder's own LFID is a repair, written with `cdp_uuid_source =
@@ -26,6 +30,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -91,14 +97,21 @@ func (f repairFlags) prefilter() bool {
 // by readers.
 type tallyReport struct {
 	Run struct {
-		Mode          string    `json:"mode"`
-		RatePerMinute int       `json:"rate_per_min"`
-		Limit         int       `json:"limit"`
-		Prefilter     bool      `json:"prefilter"`
-		Direction     string    `json:"direction"`
-		StartedAt     time.Time `json:"started_at"`
-		FinishedAt    time.Time `json:"finished_at"`
-		WalkComplete  bool      `json:"walk_complete"`
+		Mode          string `json:"mode"`
+		RatePerMinute int    `json:"rate_per_min"`
+		Limit         int    `json:"limit"`
+		Prefilter     bool   `json:"prefilter"`
+		Direction     string `json:"direction"`
+		// Recent, Shards and Shard describe which holders this run selected
+		// out of Population. Shard is 0 when Shards is 1.
+		Recent     int       `json:"recent"`
+		Shards     int       `json:"shards"`
+		Shard      int       `json:"shard"`
+		Population int       `json:"population"`
+		StartedAt  time.Time `json:"started_at"`
+		FinishedAt time.Time `json:"finished_at"`
+		// WalkComplete reports that every selected holder was walked.
+		WalkComplete bool `json:"walk_complete"`
 	} `json:"run"`
 	Counters mergerepair.Tally `json:"counters"`
 	Totals   struct {
@@ -290,7 +303,12 @@ type repairOptions struct {
 	noPrefilter   bool
 	outPath       string
 	direction     string
-	// now supplies the clock for direction=auto only; nil means time.Now.
+	// recent is how many of the newest-updated holders every run walks.
+	recent int
+	// shards splits the holders into that many slices, one walked per UTC
+	// day; 0 or 1 walks them all.
+	shards int
+	// now supplies the clock for direction=auto and the day's shard; nil means time.Now.
 	// Run timing (StartedAt/FinishedAt/DurationSeconds) always uses the real clock.
 	now func() time.Time
 	// terminationPath receives the counters-only summary; empty disables it.
@@ -369,28 +387,65 @@ func writeTerminationSummary(out tallyReport, path string) {
 // Walk directions. The walker enumerates the whole population ascending by
 // updated_at, so desc is a slice reversal before the --limit cut: a
 // deadline-truncated walk always skips a tail, and alternating which tail
-// keeps the blind spot from being the same holders every night.
+// keeps the blind spot from being the same holders every time.
 const (
 	directionAsc  = "asc"
 	directionDesc = "desc"
 	directionAuto = "auto"
 )
 
-// resolveDirection maps the flag to asc or desc. auto alternates on epoch-day
-// parity (not year-day, which repeats across Dec 31 -> Jan 1) so consecutive
-// scheduled runs face opposite ways.
-func resolveDirection(value string, now time.Time) (string, error) {
+const secondsPerDay = 86400
+
+// resolveDirection maps the flag to asc or desc. auto flips once per shard
+// cycle (every day when unsharded), so a slice faces the opposite way each time
+// it comes round. It counts from the epoch day, not the year day, which repeats
+// across Dec 31 -> Jan 1.
+func resolveDirection(value string, now time.Time, shards int) (string, error) {
 	switch value {
 	case directionAsc, directionDesc:
 		return value, nil
 	case directionAuto:
-		if (now.UTC().Unix()/86400)%2 == 0 {
+		cycle := now.UTC().Unix() / secondsPerDay / int64(max(shards, 1))
+		if cycle%2 == 0 {
 			return directionAsc, nil
 		}
 		return directionDesc, nil
 	default:
 		return "", fmt.Errorf("-direction must be asc, desc or auto, got %q", value)
 	}
+}
+
+// shardForDay is the slice walked on now's UTC day.
+func shardForDay(now time.Time, shards int) int {
+	return int(now.UTC().Unix() / secondsPerDay % int64(max(shards, 1)))
+}
+
+// shardOf assigns a user to a slice. It depends on the user id alone, so a
+// holder stays in its slice however the population around it changes.
+func shardOf(userID string, shards int) int {
+	sum := sha256.Sum256([]byte(userID))
+	return int(binary.BigEndian.Uint64(sum[:8]) % uint64(shards))
+}
+
+// selectHolders picks and orders one run's walk from the population, which is
+// ascending by updated_at. The newest `recent` holders come first, newest
+// first, so truncation never reaches them before the rest; then the holders of
+// today's shard among the others, in the walk direction.
+func selectHolders(population []holderUser, recent, shards, shard int, direction string) []holderUser {
+	cut := len(population) - min(recent, len(population))
+	selected := slices.Clone(population[cut:])
+	slices.Reverse(selected)
+
+	first := len(selected)
+	for _, u := range population[:cut] {
+		if shards <= 1 || shardOf(u.UserID, shards) == shard {
+			selected = append(selected, u)
+		}
+	}
+	if direction == directionDesc {
+		slices.Reverse(selected[first:])
+	}
+	return selected
 }
 
 // maxRepairRecords caps the per-repair listing in the tally; the counters
@@ -416,11 +471,21 @@ func run(ctx context.Context, deps repairDeps, opts repairOptions) (int, error) 
 	if opts.limit < 0 {
 		return 2, fmt.Errorf("-limit must be zero or positive, got %d", opts.limit)
 	}
+	if opts.recent < 0 {
+		return 2, fmt.Errorf("-recent must be zero or positive, got %d", opts.recent)
+	}
+	if opts.shards < 0 {
+		return 2, fmt.Errorf("-shards must be zero or positive, got %d", opts.shards)
+	}
 	now := opts.now
 	if now == nil {
 		now = time.Now
 	}
-	direction, err := resolveDirection(opts.direction, now())
+	// One reading, so the direction and the shard agree on the day.
+	day := now()
+	shards := max(opts.shards, 1)
+	shard := shardForDay(day, shards)
+	direction, err := resolveDirection(opts.direction, day, shards)
 	if err != nil {
 		return 2, err
 	}
@@ -444,6 +509,9 @@ func run(ctx context.Context, deps repairDeps, opts repairOptions) (int, error) 
 	out.Run.Limit = opts.limit
 	out.Run.Prefilter = !opts.noPrefilter
 	out.Run.Direction = direction
+	out.Run.Recent = opts.recent
+	out.Run.Shards = shards
+	out.Run.Shard = shard
 	out.Run.StartedAt = started.UTC()
 	slog.InfoContext(ctx, "merge-repair walk direction", "direction", direction, "requested", opts.direction)
 
@@ -472,11 +540,13 @@ func run(ctx context.Context, deps repairDeps, opts repairOptions) (int, error) 
 		}
 		return 1, err
 	}
-	// Reverse before the cut so desc --limit N examines the newest-updated N,
+	out.Run.Population = len(population)
+	// Order before the cut so desc --limit N examines the newest-updated N,
 	// not the oldest N in reverse.
-	if direction == directionDesc {
-		slices.Reverse(population)
-	}
+	population = selectHolders(population, opts.recent, shards, shard, direction)
+	slog.InfoContext(ctx, "merge-repair walk selection",
+		"population", out.Run.Population, "selected", len(population),
+		"recent", opts.recent, "shards", shards, "shard", shard)
 	if opts.limit > 0 && len(population) > opts.limit {
 		population = population[:opts.limit]
 	}
@@ -639,14 +709,17 @@ func holdBeforeExit(ts *termSignals, hold time.Duration) {
 
 // exitCode maps a finished tally to the CLI contract: 0 is conclusive (a
 // dry run that would repair is still conclusive — the tally carries the
-// count); 1 covers errors, warnings, interrupts and empty runs. It reads
-// the counters, never the sample slices, so the tally alone decides.
+// count); 1 covers errors, warnings, interrupts and empty runs. A run whose
+// selection holds nobody, out of a population that has holders, is not an empty
+// run: a small population can leave a shard with no one in it. It reads the
+// counters, never the sample slices, so the tally alone decides.
 func exitCode(out tallyReport) int {
 	checked := out.Counters.Examined - out.Counters.SkippedNoLFID
+	emptySelection := out.Run.Population > 0 && out.Counters.Examined == 0
 	switch {
 	case out.Counters.Errors > 0 || len(out.EnumerationWarnings) > 0 || out.Unchecked > 0 || !out.Run.WalkComplete:
 		return 1
-	case checked == 0:
+	case checked == 0 && !emptySelection:
 		return 1
 	default:
 		return 0
@@ -770,7 +843,9 @@ func realMain() int {
 	limit := flag.Int("limit", 0, "examine at most N holders in walk order (0 = all; canary path — the newest N under desc)")
 	noPrefilter := flag.Bool("no-prefilter", false, "resolve every holder; skip the stored-member pre-filter (audit mode)")
 	outPath := flag.String("out", "", "write the JSON tally here (default stdout)")
-	direction := flag.String("direction", directionAuto, "walk order: asc (oldest updated_at first), desc (newest first), or auto (alternates daily)")
+	direction := flag.String("direction", directionAuto, "walk order: asc (oldest updated_at first), desc (newest first), or auto (alternates each shard cycle; daily when unsharded)")
+	recent := flag.Int("recent", 0, "walk the N most recently updated holders first, whatever their shard (0 = none)")
+	shards := flag.Int("shards", 1, "split the holders into N fixed slices and walk one per UTC day (1 = walk them all)")
 	// The hold exists to protect the stdout->shipper path only, so its default
 	// follows the sink: 60s when stdout is the tally sink (the CronJob), none
 	// when --out names a file. An explicit --exit-hold overrides either; the
@@ -807,6 +882,8 @@ func realMain() int {
 		noPrefilter:     *noPrefilter,
 		outPath:         *outPath,
 		direction:       *direction,
+		recent:          *recent,
+		shards:          *shards,
 		exitHold:        *exitHold,
 		terminationPath: *terminationPath,
 		signals:         signals,
