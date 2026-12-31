@@ -671,22 +671,22 @@ func TestResolveDirection(t *testing.T) {
 	odd := even.Add(24 * time.Hour)                       // Jan 1, day 20819
 	require.Equal(t, int64(0), (even.Unix()/86400)%2, "fixture must land on an even epoch day")
 
-	got, err := resolveDirection(directionAuto, even)
+	got, err := resolveDirection(directionAuto, even, 1)
 	require.NoError(t, err)
 	assert.Equal(t, directionAsc, got)
-	got, err = resolveDirection(directionAuto, odd)
+	got, err = resolveDirection(directionAuto, odd, 1)
 	require.NoError(t, err)
 	assert.Equal(t, directionDesc, got)
 
 	for _, explicit := range []string{directionAsc, directionDesc} {
-		got, err = resolveDirection(explicit, odd)
+		got, err = resolveDirection(explicit, odd, 8)
 		require.NoError(t, err)
 		assert.Equal(t, explicit, got, "explicit direction ignores the clock")
 	}
 
-	_, err = resolveDirection("sideways", odd)
+	_, err = resolveDirection("sideways", odd, 1)
 	assert.Error(t, err)
-	_, err = resolveDirection("", odd)
+	_, err = resolveDirection("", odd, 1)
 	assert.Error(t, err, "empty is a usage error, never a silent default")
 }
 
@@ -748,13 +748,148 @@ func TestRunDirectionDescSelectsNewestUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 	var autoOut tallyReport
 	require.NoError(t, json.Unmarshal(raw, &autoOut))
-	want, err := resolveDirection(directionAuto, fixed)
+	want, err := resolveDirection(directionAuto, fixed, 1)
 	require.NoError(t, err)
 	assert.Equal(t, want, autoOut.Run.Direction)
 	assert.NotEqual(t, directionAuto, autoOut.Run.Direction)
 	// The fixed clock steers direction only; run timing stays on the real clock.
 	assert.GreaterOrEqual(t, autoOut.DurationSeconds, 0.0)
 	assert.False(t, autoOut.Run.FinishedAt.Before(autoOut.Run.StartedAt))
+}
+
+func TestResolveDirectionFlipsPerShardCycle(t *testing.T) {
+	// With eight shards each slice comes round every eighth day; the direction
+	// it meets must differ from last time, or its tail is never walked.
+	const shards = 8
+	start := time.Date(2026, 12, 31, 3, 0, 0, 0, time.UTC)
+	for offset := range shards {
+		day := start.AddDate(0, 0, offset)
+		next := day.AddDate(0, 0, shards)
+		require.Equal(t, shardForDay(day, shards), shardForDay(next, shards))
+
+		first, err := resolveDirection(directionAuto, day, shards)
+		require.NoError(t, err)
+		second, err := resolveDirection(directionAuto, next, shards)
+		require.NoError(t, err)
+		assert.NotEqual(t, first, second, "day offset %d", offset)
+	}
+}
+
+func holdersNamed(names ...string) []holderUser {
+	out := make([]holderUser, len(names))
+	for i, n := range names {
+		out[i] = holderUser{UserID: "auth0|" + n, Username: n, StoredUUID: "uuid-" + n}
+	}
+	return out
+}
+
+func holderNames(holders []holderUser) []string {
+	out := make([]string, len(holders))
+	for i, h := range holders {
+		out[i] = h.Username
+	}
+	return out
+}
+
+func TestSelectHolders(t *testing.T) {
+	// Ascending by updated_at, as the walker returns them.
+	population := holdersNamed("a", "b", "c", "d", "e")
+
+	assert.Equal(t, []string{"a", "b", "c", "d", "e"},
+		holderNames(selectHolders(population, 0, 1, 0, directionAsc)))
+	assert.Equal(t, []string{"e", "d", "c", "b", "a"},
+		holderNames(selectHolders(population, 0, 1, 0, directionDesc)))
+	assert.Equal(t, []string{"e", "d", "a", "b", "c"},
+		holderNames(selectHolders(population, 2, 1, 0, directionAsc)),
+		"recent holders lead, newest first, and are not repeated")
+	assert.Equal(t, []string{"e", "d", "c", "b", "a"},
+		holderNames(selectHolders(population, 2, 1, 0, directionDesc)))
+	assert.Equal(t, []string{"e", "d", "c", "b", "a"},
+		holderNames(selectHolders(population, 50, 4, 1, directionAsc)),
+		"a recent count past the population takes everyone")
+	assert.Equal(t, []string{"a", "b", "c", "d", "e"}, holderNames(population),
+		"the input keeps its order")
+}
+
+func TestSelectHoldersShardsPartitionTheOlderHolders(t *testing.T) {
+	const shards, recent = 8, 10
+	names := make([]string, 1000)
+	for i := range names {
+		names[i] = fmt.Sprintf("user%04d", i)
+	}
+	population := holdersNamed(names...)
+	newest := names[len(names)-recent:]
+
+	seen := make(map[string]int)
+	for shard := range shards {
+		selected := holderNames(selectHolders(population, recent, shards, shard, directionAsc))
+		require.ElementsMatch(t, newest, selected[:recent], "every shard walks the recent holders")
+		for _, name := range selected[recent:] {
+			seen[name]++
+		}
+		assert.InDelta(t, (len(names)-recent)/shards, len(selected)-recent, 40, "shard %d is balanced", shard)
+	}
+	require.Len(t, seen, len(names)-recent, "the shards cover every older holder")
+	for name, count := range seen {
+		assert.Equal(t, 1, count, "%s belongs to one shard", name)
+	}
+}
+
+func TestRunWalksTodaysSelection(t *testing.T) {
+	population := holdersNamed("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
+	day := time.Date(2026, 12, 31, 3, 0, 0, 0, time.UTC)
+	const shards, recent = 2, 3
+
+	var walked []string
+	deps := repairDeps{
+		client: &stubCDPClient{
+			listFn: func(_ context.Context, memberID string) ([]cdp.MemberIdentity, error) {
+				name := strings.TrimPrefix(memberID, "uuid-")
+				walked = append(walked, name)
+				return []cdp.MemberIdentity{lfid(name)}, nil
+			},
+		},
+		writer: &stubWriter{},
+		list: func(context.Context) ([]holderUser, []string, error) {
+			return slices.Clone(population), nil, nil
+		},
+	}
+
+	outPath := filepath.Join(t.TempDir(), "tally.json")
+	code, err := run(context.Background(), deps, repairOptions{
+		ratePerMinute: 60000, dryRun: true, outPath: outPath, direction: directionAuto,
+		recent: recent, shards: shards, now: func() time.Time { return day },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, code, "walking the whole selection is a conclusive run")
+
+	raw, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	var out tallyReport
+	require.NoError(t, json.Unmarshal(raw, &out))
+
+	want := selectHolders(population, recent, shards, shardForDay(day, shards), out.Run.Direction)
+	assert.Equal(t, holderNames(want), walked)
+	assert.Equal(t, len(want), out.Counters.Examined)
+	assert.Equal(t, len(population), out.Run.Population)
+	assert.Equal(t, recent, out.Run.Recent)
+	assert.Equal(t, shards, out.Run.Shards)
+	assert.Equal(t, shardForDay(day, shards), out.Run.Shard)
+	assert.True(t, out.Run.WalkComplete)
+	assert.Zero(t, out.Unchecked)
+}
+
+func TestRunRejectsNegativeSelectionFlags(t *testing.T) {
+	for name, opts := range map[string]repairOptions{
+		"recent": {ratePerMinute: 50, direction: directionAsc, recent: -1},
+		"shards": {ratePerMinute: 50, direction: directionAsc, shards: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, err := run(context.Background(), repairDeps{}, opts)
+			assert.Equal(t, 2, code)
+			assert.ErrorContains(t, err, "-"+name)
+		})
+	}
 }
 
 func TestRunRejectsUnknownDirection(t *testing.T) {

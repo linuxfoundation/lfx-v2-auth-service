@@ -68,10 +68,10 @@ provisioningConsumer:
 # scheduled unless enabled, and dryRun defaults to true so enabling the
 # schedule can never switch an environment to live writes.
 #
-# "Disjoint from the consumer" is rate-level, not time-level: a full walk
-# takes ~21h at the default cap, so the job overlaps the consumer most of
-# the day by construction. Separation is the uniform cap plus the off-peak
-# start, on the shared per-client CDP budget.
+# "Disjoint from the consumer" is rate-level, not time-level: a run can last
+# most of the day, so the job overlaps the consumer by construction.
+# Separation is the uniform cap plus the off-peak start, on the shared
+# per-client CDP budget.
 mergeRepair:
   enabled: false
   # schedule is the off-peak start (UTC). The walk itself runs most of the day.
@@ -84,12 +84,20 @@ mergeRepair:
   rate: 50
   # limit examines at most N holders (0 = all; canary path).
   limit: 0
+  # shards and recent cover a population too large to walk in one run (about
+  # rate x 60 x 23 holders). shards splits the holders into N fixed slices and
+  # walks one per UTC day, so every holder is checked once every N days
+  # (1 = all of them every run). recent also walks the N most recently updated
+  # holders first on every run (0 = none). Keep
+  # recent + holders / shards within what one run can check.
+  shards: 1
+  recent: 0
   # noPrefilter resolves every holder instead of checking the stored member
   # first (audit mode).
   noPrefilter: false
   # direction is the walk order: asc (oldest updated_at first), desc (newest
-  # first) or auto, which alternates daily so a deadline-truncated tail is
-  # never the same holders two nights running.
+  # first) or auto, which alternates each shard cycle (daily when unsharded)
+  # so a deadline-truncated tail is not the same holders twice running.
   direction: auto
   # activeDeadlineSeconds must stay under 24h so runs cannot pile up; a repeat
   # walk is correct, only slow, so expiry simply yields to the next schedule.
