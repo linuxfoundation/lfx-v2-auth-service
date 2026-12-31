@@ -84,12 +84,14 @@ mergeRepair:
   rate: 50
   # limit examines at most N holders (0 = all; canary path).
   limit: 0
-  # shards and recent cover a population too large to walk in one run (about
-  # rate x 60 x 23 holders). shards splits the holders into N fixed slices and
-  # walks one per UTC day, so every holder is checked once every N days
-  # (1 = all of them every run). recent also walks the N most recently updated
-  # holders first on every run (0 = none). Keep
-  # recent + holders / shards within what one run can check.
+  # shards and recent cover a population too large to walk in one run. shards
+  # splits the holders into N fixed slices and walks one per UTC day, so every
+  # holder is checked once every N days (1 = all of them every run). recent also
+  # walks the N most recently updated holders first on every run (0 = none).
+  # A run can make at most about rate x 60 x 23 CDP calls, less the time
+  # enumeration takes. A holder costs one call when its stored member agrees and
+  # up to three otherwise, plus retries, so keep recent + holders / shards well
+  # under that.
   shards: 1
   recent: 0
   # noPrefilter resolves every holder instead of checking the stored member

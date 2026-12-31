@@ -557,6 +557,21 @@ func TestExitCode(t *testing.T) {
 		assert.Equal(t, 1, exitCode(out))
 	})
 
+	t.Run("a population with nobody selected exits 0", func(t *testing.T) {
+		out := tallyReport{}
+		out.Run.WalkComplete = true
+		out.Run.Population = 5
+		assert.Equal(t, 0, exitCode(out))
+	})
+
+	t.Run("a run where every examined holder was skipped exits 1", func(t *testing.T) {
+		out := tallyReport{}
+		out.Run.WalkComplete = true
+		out.Run.Population = 5
+		out.Counters.Add(mergerepair.VerdictSkippedNoLFID)
+		assert.Equal(t, 1, exitCode(out))
+	})
+
 	t.Run("a truncated walk exits 1 even when every examined holder was clean", func(t *testing.T) {
 		out := tallyReport{}
 		out.Counters.Add(mergerepair.VerdictUnchangedAgrees)
@@ -877,6 +892,31 @@ func TestRunWalksTodaysSelection(t *testing.T) {
 	assert.Equal(t, shardForDay(day, shards), out.Run.Shard)
 	assert.True(t, out.Run.WalkComplete)
 	assert.Zero(t, out.Unchecked)
+}
+
+func TestRunSucceedsWhenTodaysShardIsEmpty(t *testing.T) {
+	const shards = 8
+	population := holdersNamed("a")
+	day := time.Date(2026, 12, 31, 3, 0, 0, 0, time.UTC)
+	for shardForDay(day, shards) == shardOf(population[0].UserID, shards) {
+		day = day.AddDate(0, 0, 1)
+	}
+
+	deps := repairDeps{
+		client: &stubCDPClient{},
+		writer: &stubWriter{},
+		list: func(context.Context) ([]holderUser, []string, error) {
+			return population, nil, nil
+		},
+	}
+
+	code, err := run(context.Background(), deps, repairOptions{
+		ratePerMinute: 50, dryRun: true, direction: directionAsc, shards: shards,
+		outPath: filepath.Join(t.TempDir(), "tally.json"),
+		now:     func() time.Time { return day },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, code)
 }
 
 func TestRunRejectsNegativeSelectionFlags(t *testing.T) {

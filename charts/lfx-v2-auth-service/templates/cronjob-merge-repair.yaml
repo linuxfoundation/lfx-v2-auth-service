@@ -100,7 +100,7 @@ spec:
                 {{- if .Values.mergeRepair.recent }}
                 - --recent={{ int .Values.mergeRepair.recent }}
                 {{- end }}
-                {{- if gt (int .Values.mergeRepair.shards) 1 }}
+                {{- if and .Values.mergeRepair.shards (ne (int .Values.mergeRepair.shards) 1) }}
                 - --shards={{ int .Values.mergeRepair.shards }}
                 {{- end }}
                 - --exit-hold={{ .Values.mergeRepair.exitHoldSeconds }}s

@@ -709,14 +709,17 @@ func holdBeforeExit(ts *termSignals, hold time.Duration) {
 
 // exitCode maps a finished tally to the CLI contract: 0 is conclusive (a
 // dry run that would repair is still conclusive — the tally carries the
-// count); 1 covers errors, warnings, interrupts and empty runs. It reads
-// the counters, never the sample slices, so the tally alone decides.
+// count); 1 covers errors, warnings, interrupts and empty runs. A run whose
+// selection holds nobody, out of a population that has holders, is not an empty
+// run: a small population can leave a shard with no one in it. It reads the
+// counters, never the sample slices, so the tally alone decides.
 func exitCode(out tallyReport) int {
 	checked := out.Counters.Examined - out.Counters.SkippedNoLFID
+	emptySelection := out.Run.Population > 0 && out.Counters.Examined == 0
 	switch {
 	case out.Counters.Errors > 0 || len(out.EnumerationWarnings) > 0 || out.Unchecked > 0 || !out.Run.WalkComplete:
 		return 1
-	case checked == 0:
+	case checked == 0 && !emptySelection:
 		return 1
 	default:
 		return 0
