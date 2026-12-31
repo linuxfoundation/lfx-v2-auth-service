@@ -400,6 +400,82 @@ func TestInitStructureLogConfigWritesNothingToStderr(t *testing.T) {
 	}
 }
 
+// Command-line jobs keep stdout for their own output, so every record must be
+// JSON on stderr, with its level in the field Datadog reads the status from.
+func TestInitCommandLogConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		logLevel  string
+		wantDebug bool
+	}{
+		{name: "info when unset", logLevel: ""},
+		{name: "info on invalid", logLevel: "invalid"},
+		{name: "LOG_LEVEL overrides", logLevel: "debug", wantDebug: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LOG_LEVEL", tt.logLevel)
+			t.Setenv("LOG_ADD_SOURCE", "false")
+
+			prevLogger := slog.Default()
+			prevStderr := os.Stderr
+			prevStdout := os.Stdout
+			t.Cleanup(func() {
+				slog.SetDefault(prevLogger)
+				os.Stderr = prevStderr
+				os.Stdout = prevStdout
+			})
+
+			errOut, err := os.CreateTemp(t.TempDir(), "stderr")
+			if err != nil {
+				t.Fatalf("failed to create temp stderr: %v", err)
+			}
+			stdOut, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatalf("failed to create temp stdout: %v", err)
+			}
+			os.Stderr = errOut
+			os.Stdout = stdOut
+
+			InitCommandLogConfig()
+			slog.Debug("debug probe")
+			slog.Info("info probe")
+			slog.Warn("warn probe")
+
+			if err := errOut.Close(); err != nil {
+				t.Fatalf("failed to close temp stderr: %v", err)
+			}
+			if err := stdOut.Close(); err != nil {
+				t.Fatalf("failed to close temp stdout: %v", err)
+			}
+			logged, err := os.ReadFile(errOut.Name())
+			if err != nil {
+				t.Fatalf("failed to read temp stderr: %v", err)
+			}
+			printed, err := os.ReadFile(stdOut.Name())
+			if err != nil {
+				t.Fatalf("failed to read temp stdout: %v", err)
+			}
+
+			if len(printed) != 0 {
+				t.Errorf("expected no stdout output, got %q", printed)
+			}
+			for _, want := range []string{
+				`"level":"INFO","msg":"info probe"`,
+				`"level":"WARN","msg":"warn probe"`,
+			} {
+				if !strings.Contains(string(logged), want) {
+					t.Errorf("stderr missing %s: %s", want, logged)
+				}
+			}
+			if got := strings.Contains(string(logged), `"msg":"debug probe"`); got != tt.wantDebug {
+				t.Errorf("debug record present = %t, want %t: %s", got, tt.wantDebug, logged)
+			}
+		})
+	}
+}
+
 // otelhttp extracts client-supplied baggage into the request context (the
 // OTEL_PROPAGATORS default includes it), so baggage enrichment must stay off:
 // a caller could otherwise inject PII or shadow trusted fields.

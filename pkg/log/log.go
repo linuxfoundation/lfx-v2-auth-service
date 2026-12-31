@@ -5,6 +5,7 @@ package log
 
 import (
 	"context"
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -59,6 +60,19 @@ func AppendCtx(parent context.Context, attr slog.Attr) context.Context {
 
 // InitStructureLogConfig sets the structured log behavior
 func InitStructureLogConfig() {
+	initDefaultLogger(os.Stdout, logLevelDefault)
+}
+
+// InitCommandLogConfig sets the structured log behavior for command-line jobs:
+// records go to stderr, keeping stdout for the command's own output, and the
+// level is info unless LOG_LEVEL says otherwise.
+func InitCommandLogConfig() {
+	initDefaultLogger(os.Stderr, slog.LevelInfo)
+}
+
+// initDefaultLogger installs the JSON handler writing to w as the slog default,
+// using fallback when LOG_LEVEL names no level.
+func initDefaultLogger(w io.Writer, fallback slog.Level) {
 
 	// Resolve configuration BEFORE emitting any log record: until
 	// slog.SetDefault is called, slog writes unformatted text to os.Stderr,
@@ -73,7 +87,7 @@ func InitStructureLogConfig() {
 	case info:
 		logOptions.Level = slog.LevelInfo
 	default:
-		logOptions.Level = logLevelDefault
+		logOptions.Level = fallback
 	}
 
 	addSourceBool := false
@@ -82,7 +96,7 @@ func InitStructureLogConfig() {
 	}
 	logOptions.AddSource = addSourceBool
 
-	var h slog.Handler = slog.NewJSONHandler(os.Stdout, logOptions)
+	var h slog.Handler = slog.NewJSONHandler(w, logOptions)
 	log.SetFlags(log.Llongfile)
 
 	// Wrap with slog-otel handler to add trace_id and span_id from context.
